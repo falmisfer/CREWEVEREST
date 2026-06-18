@@ -1,0 +1,96 @@
+{
+  "project_name": "CrewEverest",
+  "theme": "light",
+  "archetype": "4 (Swiss & High-Contrast)",
+  "typography": {
+    "font_family": "Tajawal, sans-serif",
+    "headings": {
+      "h1": "text-4xl sm:text-5xl font-black tracking-tight",
+      "h2": "text-2xl sm:text-3xl font-bold tracking-tight",
+      "h3": "text-xl sm:text-2xl font-bold",
+      "h4": "text-lg sm:text-xl font-bold"
+    },
+    "body": "text-base font-normal leading-relaxed text-slate-600",
+    "small": "text-sm font-medium text-slate-500",
+    "google_fonts_url": "https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700;800;900&display=swap"
+  },
+  "colors": {
+    "background": "bg-slate-50",
+    "surface": "bg-white",
+    "header": "bg-slate-900",
+    "primary_gradient": "bg-gradient-to-r from-cyan-400 to-blue-600",
+    "primary_text_gradient": "bg-clip-text text-transparent bg-gradient-to-r from-cyan-400 to-blue-600",
+    "qr_card_gradient": "bg-gradient-to-br from-slate-900 via-slate-800 to-blue-900",
+    "accent_cyan": "cyan-500",
+    "accent_blue": "blue-600",
+    "text_primary": "text-slate-900",
+    "text_secondary": "text-slate-500",
+    "text_inverse": "text-white",
+    "border": "border-slate-200"
+  },
+  "spacing_and_layout": {
+    "direction": "rtl",
+    "container": "max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8",
+    "card_padding": "p-6 sm:p-8",
+    "border_radius": "rounded-2xl",
+    "gap": "gap-6 sm:gap-8",
+    "grid_modes": {
+      "dashboard": "grid grid-cols-1 lg:grid-cols-3 gap-8"
+    }
+  },
+  "components": {
+    "header": {
+      "description": "Dark navy header (bg-slate-900). Logo on the right with cyan/blue gradient text. Two-tab navigation in the center or left. Must be sticky at the top with z-50.",
+      "classes": "sticky top-0 z-50 w-full bg-slate-900 text-white border-b border-slate-800 py-4"
+    },
+    "tabs": {
+      "description": "Two main sections: Job Seekers (🎯) and Career Advisory (🧭). Use pills or underline for active state.",
+      "active_classes": "bg-slate-800 text-cyan-400 rounded-lg px-4 py-2 flex items-center gap-2",
+      "inactive_classes": "text-slate-400 hover:text-slate-200 px-4 py-2 flex items-center gap-2 transition-colors"
+    },
+    "card": {
+      "description": "White surface, rounded-2xl, subtle shadow. Generous padding.",
+      "classes": "bg-white rounded-2xl shadow-sm border border-slate-100 p-6"
+    },
+    "qr_card": {
+      "description": "Verified identity card. Dark gradient. Contains QR code wrapper (bg-white p-2 rounded-xl), user details, and 'Verified by AI' badge.",
+      "classes": "bg-gradient-to-br from-slate-900 via-slate-800 to-blue-900 rounded-2xl p-6 sm:p-8 text-white relative overflow-hidden shadow-lg"
+    },
+    "mentor_card": {
+      "description": "White card, rounded-2xl. Avatar image, star rating, expertise tags (cyan/blue background with low opacity), and pricing in SAR (Saudi Riyal). Includes 'Book Session' CTA.",
+      "layout": "Flex column. Avatar top right, info, tags wrapped, price bottom left, CTA full width."
+    },
+    "progress_bar": {
+      "description": "AI scoring progress bars with RTL direction (filling from right to left). Use gradient for the fill.",
+      "track": "h-2 w-full bg-slate-100 rounded-full overflow-hidden",
+      "fill": "h-full bg-gradient-to-l from-cyan-400 to-blue-600 rounded-full"
+    },
+    "button_primary": {
+      "classes": "w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-xl transition-all shadow-sm hover:shadow-md active:scale-95"
+    },
+    "badge": {
+      "classes": "inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-cyan-50 text-cyan-700 border border-cyan-100"
+    }
+  },
+  "media": {
+    "avatars": [
+      "https://images.unsplash.com/photo-1624411024074-18a756682b50?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2NzR8MHwxfHNlYXJjaHwyfHxhcmFiJTIwYnVzaW5lc3MlMjBwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdHxlbnwwfHx8fDE3ODE3OTI3NjB8MA&ixlib=rb-4.1.0&q=85",
+      "https://images.unsplash.com/photo-1600878459138-e1123b37cb30?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2NzR8MHwxfHNlYXJjaHwxfHxhcmFiJTIwYnVzaW5lc3MlMjBwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdHxlbnwwfHx8fDE3ODE3OTI3NjB8MA&ixlib=rb-4.1.0&q=85",
+      "https://images.unsplash.com/photo-1616147147027-60d49d3582c4?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2NzR8MHwxfHNlYXJjaHwzfHxhcmFiJTIwYnVzaW5lc3MlMjBwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdHxlbnwwfHx8fDE3ODE3OTI3NjB8MA&ixlib=rb-4.1.0&q=85"
+    ],
+    "abstract_background": "https://images.pexels.com/photos/12843342/pexels-photo-12843342.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"
+  },
+  "instructions_to_main_agent": [
+    "CRITICAL: Set `<html dir='rtl' lang='ar'>` in the document root (`index.html`).",
+    "CRITICAL: Add Tajawal font from Google Fonts to index.css and configure Tailwind (`fontFamily: { sans: ['Tajawal', 'sans-serif'] }`).",
+    "Ensure the layout relies on logical properties or Tailwind's built-in RTL support. When dir='rtl' is set, Tailwind natively handles direction, but use flex/grid carefully with start/end alignments.",
+    "Implement two main views toggleable via the header navigation.",
+    "Job Seekers Tab: Build a dashboard grid. Column 1: CV Upload component and AI Scoring (Progress bars). Column 2: The Verified Identity QR Card and AI Gap Analysis text.",
+    "Career Advisory Tab: Build a grid of Mentor Cards. Display avatar, name, specialty, rating, and session price in 'SAR'. Add a 'Book Session' button that opens a confirmation modal.",
+    "Use Lucide-react for icons, ensuring icons that imply direction (like arrows) are appropriate for RTL.",
+    "Mock AI CV Analysis with realistic Arabic placeholder text and scores.",
+    "Mock Stripe checkout flow with a nice modal when clicking 'Book Session'.",
+    "Ensure high contrast and generous padding (p-6 or p-8) to meet the premium SaaS aesthetic.",
+    "All interactive elements MUST have `data-testid` attributes (e.g., `data-testid='cv-upload-button'`)."
+  ]
+}
