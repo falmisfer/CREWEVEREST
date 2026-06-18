@@ -291,10 +291,12 @@ async def get_qr_code(user: dict = Depends(get_current_user), request: Request =
 
 @api_router.get("/verify/{token}")
 async def verify_profile(token: str):
-    profile = await db.cv_profiles.find_one({"verification_token": token}, {"_id": 0, "user_id": 0})
+    profile = await db.cv_profiles.find_one({"verification_token": token})
     if not profile:
         raise HTTPException(status_code=404, detail="رمز التحقق غير صالح")
-    user = await db.users.find_one({"id": (await db.cv_profiles.find_one({"verification_token": token}))["user_id"]}, {"_id": 0, "password_hash": 0})
+    user = await db.users.find_one({"id": profile["user_id"]}, {"_id": 0, "password_hash": 0})
+    profile.pop("_id", None)
+    profile.pop("user_id", None)
     return {"profile": profile, "user": {"name": user["name"], "email": user["email"], "role": user["role"]} if user else None}
 
 
