@@ -1,66 +1,80 @@
-# CrewEverest — Product Requirements (PRD)
+# CREW EVEREST — Product Requirements (PRD)
 
-## Original Problem Statement
-بناء منصة CrewEverest — منصة ذكاء المواهب بالذكاء الاصطناعي باللغة العربية (RTL). نموذج HTML أولي بشاشتين أساسيتين (CV + AI + QR، الإرشاد المهني)، ثم إضافة: فيديوهات المقابلة (للمرشحين)، لوحة الشركات (Recruiters)، واشتراك شهري للشركات.
+## Vision
+Trust infrastructure for human capital — a verification layer that turns professional claims into verifiable assets, where AI augments expert judgment to produce decision-grade signals.
 
 ## Tech Stack
-- Backend: FastAPI + Motor (MongoDB async) + boto3 (S3)
-- Frontend: React 19 + Tailwind + lucide-react + react-router-dom v7
-- AI: GPT-5.2 via Emergent LLM Key (emergentintegrations)
-- Payments: Stripe Checkout (SAR) للحجوزات الفردية + Mock subscriptions للشركات
-- Auth: JWT (Bearer + httpOnly cookies) + bcrypt + roles (candidate/recruiter/admin)
-- Storage: AWS S3 (bucket: `creweverest-videos`, region: `us-east-1`) للفيديوهات
-- Video: WebRTC `getUserMedia` + `MediaRecorder` API داخل المتصفح
-- QR: python `qrcode` → PNG base64
+- Backend: FastAPI + MongoDB (Motor async) + boto3 (S3)
+- Frontend: React 19 + Tailwind + react-router-dom v7
+- AI: GPT-5.2 via Emergent LLM Key (provider-agnostic Layer; will migrate to AWS Bedrock if needed)
+- Storage: AWS S3 (us-east-1) for videos + (planned) CVs + Verified Resumes
+- Payments: Stripe (one-time bookings) + Mock subscriptions
+- Auth: JWT (Bearer + httpOnly cookies) + bcrypt
+- QR: python `qrcode`
 
-## User Personas
-- **Candidate** (الباحث عن عمل): يرفع CV، يحلل بـ AI، يستخرج QR موثّق، يسجل فيديوهات إجابات على أسئلة مقابلة شخصية، يحجز جلسات مع خبراء.
-- **Recruiter / Company** (الشركات): يشترك بخطة شهرية، يتصفح المرشحين الموثّقين حسب التقييم + المهارات + الفيديوهات، يشاهد فيديوهات المقابلات.
-- **Admin** (مشرف): إدارة كاملة (يرى كل شيء).
+## User Roles (7)
+- **candidate** — مرشّح / باحث عن عمل
+- **career_guidance_seeker** — يبحث عن إرشاد مهني
+- **recruitment_expert** — خبير توظيف
+- **career_mentor** — مرشد مهني
+- **employer** — شركة / موظّف توظيف
+- **training_provider** — مزوّد تدريب
+- **admin** — مشرف
 
-## Core Requirements (static)
-- Arabic RTL throughout, Tajawal font
-- Real AI CV analysis (GPT-5.2)
-- Real QR code with `/api/verify/{token}` endpoint
-- Stripe Checkout in SAR for one-time bookings
-- JWT + RBAC
-- AWS S3 storage for interview videos with presigned URLs (1hr)
-- Subscribed-only access to candidate videos for recruiters
-- Mock B2B subscriptions (3 plans)
+## LinkedIn Policy (configurable)
+- candidate/career_guidance_seeker with experience < 3 years → optional (recommended)
+- candidate/career_guidance_seeker with experience ≥ 3 years → mandatory
+- recruitment_expert / career_mentor → always mandatory
+- Admin Exception workflow available for all "mandatory" cases
 
-## Implemented
-### Iteration 1 (2026-06-18) ✅
-- JWT auth + admin seed + bcrypt + cookies + Bearer
-- AI CV analysis (skills, scores, gaps, summary) via GPT-5.2
-- QR code with verification URL
-- 6 expert mentors + category filters
-- Stripe Checkout (SAR) for booking sessions
-- Frontend: Login, Register, Seeker, Advisory, BookingSuccess
-- 22/22 backend tests + all frontend E2E pass
+## Core Workflows (in scope for current build)
+1. Candidate Verification (full journey)
+2. Expert Verification + Onboarding
+3. AI Assessment (adaptive)
+4. Interview Recording
+5. AI Interview Analysis
+6. Career Readiness Score (50% expert + 30% AI video + 20% assessment)
+7. Verified Resume (PDF + QR + Verification ID)
+8. Employer Verification (scaffold)
+9. Training Provider Verification (scaffold)
 
-### Iteration 2 (2026-06-19) ✅
-- **Video Interviews**: WebRTC `MediaRecorder` recording in-browser, S3 upload, personalized prompts (5 default + up to 2 from CV skill_gaps)
-- **Recruiter Dashboard**: Browse verified candidates (CV + videos), search by skill, detail modal with video player
-- **Mock B2B Subscriptions**: 3 plans (Starter 999 / Pro 2499 / Enterprise 4999 SAR/month), `mock=true` flag, 30-day expiry
-- **Role-aware Header**: Different tabs for candidate vs recruiter vs admin; recruiter `/` redirects to `/recruiter`
-- **Authorization**: 402 if recruiter has no subscription, 403 cross-role, owner/admin always allowed
-- 48/48 backend tests (22 regression + 26 new) + all frontend flows pass
+## Out of Scope (deferred)
+- Executive Hiring Track
+- Mentorship Marketplace
+- Labor Market Intelligence
+- ATS Integrations
+- Live Chime SDK Video (using MediaRecorder for now)
+- Real Stripe Subscriptions (mock for now)
 
-## Backlog (P1)
-- Live two-way WebRTC video call between expert and candidate (with WebSocket signaling)
-- Real Stripe Subscriptions (recurring) for B2B plans
-- Booking calendar / time slots after Stripe payment
-- AI-generated personalized interview questions (more dynamic, per session)
-- Recruiter "shortlist" / favorites
-- Email notifications (SendGrid)
+## Implementation Progress
 
-## Backlog (P2)
-- Admin dashboard for expert + plan CRUD
-- Multi-tenancy for enterprise accounts
-- API access for Enterprise plan
-- Skill progression tracking
-- Public profile page (richer than current verify endpoint)
-- Refactor server.py into routers (auth/cv/experts/payments/interviews/subscriptions/recruiter)
+### Cycle 1 — Foundation (2026-06-19) ✅
+- 7-role registration with consent collection (Privacy + AI + Recording)
+- Configuration Engine (24 default policies, editable from Admin)
+- Specializations tree seed (8 main + 27 sub)
+- Profile Setup wizard (3 steps: specialization, experience, LinkedIn)
+- LinkedIn Conditional Policy evaluation logic
+- Exception Request submission + Admin approval queue
+- Verification State Machine (verifications collection + history)
+- Audit Logging (all sensitive actions)
+- User Consents (PDPL-compliant audit trail)
+- Verification Tracker page (7-step visualization)
+- Role-aware Header + routing
+
+### Cycle 2 — CV + Adaptive Assessment (pending)
+### Cycle 3 — Interview + AI Analysis + CRS + Verified Resume PDF (pending)
+### Cycle 4 — Admin Panel + E2E Testing + Demo (pending)
+
+## Career Readiness Score Formula (configurable)
+```
+CRS = 0.50 × expert_evaluation
+    + 0.30 × ai_video_analysis
+    + 0.20 × assessment_score
+
+Pass: CRS >= 80
+Needs Development: 60 <= CRS < 80 (90-day window)
+Failed: CRS < 60
+```
 
 ## Test Credentials
 See `/app/memory/test_credentials.md`

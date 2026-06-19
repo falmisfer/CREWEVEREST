@@ -3,6 +3,18 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { LogOut, ShieldCheck } from "lucide-react";
 
+const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
+const ROLE_LABELS = {
+  candidate: "مرشّح",
+  career_guidance_seeker: "باحث عن إرشاد",
+  recruitment_expert: "خبير توظيف",
+  career_mentor: "مرشد مهني",
+  employer: "موظّف توظيف",
+  recruiter: "موظّف توظيف",
+  training_provider: "مزوّد تدريب",
+  admin: "مشرف",
+};
+
 export default function Header() {
   const { user, logout } = useAuth();
   const loc = useLocation();
@@ -11,9 +23,10 @@ export default function Header() {
   const path = loc.pathname;
   const tabBase = "px-4 py-3 text-sm font-bold border-b-2 transition-all duration-200 flex items-center gap-2 whitespace-nowrap";
 
-  const candidateTabs = [
-    { to: "/", id: "seeker", label: "🎯 الباحثون عن عمل", match: (p) => p === "/" },
-    { to: "/interviews", id: "interviews", label: "🎥 فيديوهات المقابلة", match: (p) => p.startsWith("/interviews") },
+  const individualTabs = [
+    { to: "/verification", id: "verification", label: "🛤️ رحلة التحقق", match: (p) => p === "/" || p.startsWith("/verification") || p.startsWith("/setup") },
+    { to: "/cv", id: "cv", label: "📄 السيرة الذاتية", match: (p) => p.startsWith("/cv") },
+    { to: "/interviews", id: "interviews", label: "🎥 مقابلاتي", match: (p) => p.startsWith("/interviews") },
     { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") || p.startsWith("/booking") },
   ];
 
@@ -23,11 +36,14 @@ export default function Header() {
     { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") },
   ];
 
-  const tabs = user?.role === "recruiter" ? recruiterTabs
-    : user?.role === "admin" ? [...candidateTabs, ...recruiterTabs.filter(t => t.id !== "advisory")]
-    : candidateTabs;
+  let tabs = [];
+  if (user) {
+    if (INDIVIDUAL_ROLES.has(user.role)) tabs = individualTabs;
+    else if (user.role === "employer" || user.role === "recruiter") tabs = recruiterTabs;
+    else if (user.role === "admin") tabs = [...individualTabs, ...recruiterTabs];
+  }
 
-  const roleLabel = user?.role === "admin" ? "مشرف" : user?.role === "recruiter" ? "موظف توظيف" : "مرشح";
+  const roleLabel = ROLE_LABELS[user?.role] || user?.role;
 
   return (
     <header className="sticky top-0 z-40 bg-slate-900 text-white border-b border-slate-800 grain relative" data-testid="app-header">
@@ -37,7 +53,7 @@ export default function Header() {
             C
           </div>
           <div>
-            <div className="font-extrabold leading-tight text-base">CrewEverest</div>
+            <div className="font-extrabold leading-tight text-base">CREW EVEREST</div>
             <div className="text-[10px] text-cyan-300 tracking-[0.2em] font-bold">AI TALENT INTELLIGENCE</div>
           </div>
         </Link>
@@ -67,7 +83,7 @@ export default function Header() {
         </div>
       </div>
 
-      {user && (
+      {user && tabs.length > 0 && (
         <div className="max-w-6xl mx-auto px-5 relative z-10 overflow-x-auto">
           <div className="flex gap-1">
             {tabs.map((t) => {

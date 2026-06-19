@@ -30,6 +30,15 @@ from emergentintegrations.payments.stripe.checkout import (
     CheckoutSessionRequest,
 )
 from s3_service import upload_video, presigned_get_url, delete_video
+from seeds import SPECIALIZATIONS_SEED, DEFAULT_CONFIGS
+from policy_engine import (
+    get_config, set_config, invalidate_config_cache,
+    evaluate_linkedin_requirement, calculate_crs,
+)
+
+# Roles allowed at registration
+ROLES_PUBLIC = {"candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor", "employer", "training_provider"}
+ROLES_ALL = ROLES_PUBLIC | {"admin"}
 
 # -------------------- Setup --------------------
 JWT_ALGORITHM = "HS256"
@@ -112,12 +121,31 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6)
     name: str
-    role: str = "candidate"  # candidate | recruiter | admin
+    role: str = "candidate"
+    consent_privacy: bool = False
+    consent_ai_analysis: bool = False
+    consent_recording: bool = False
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class ProfileSetupRequest(BaseModel):
+    specialization_code: str
+    sub_specialization_code: Optional[str] = None
+    experience_level: str  # entry, mid, senior, executive
+    years_experience: int = Field(ge=0, le=60)
+    languages: List[str] = []
+    phone: Optional[str] = None
+    linkedin_url: Optional[str] = None
+
+
+class ExceptionRequestBody(BaseModel):
+    reason: str = Field(min_length=50, max_length=2000)
+    supporting_urls: List[str] = []
+    credibility_statement: str = Field(min_length=20, max_length=1000)
 
 
 class ExpertCreate(BaseModel):
@@ -138,11 +166,17 @@ class BookingCheckoutRequest(BaseModel):
 
 # -------------------- Auth Endpoints --------------------
 @api_router.post("/auth/register")
-async def register(payload: RegisterRequest, response: Response):
+async def register(payload: RegisterRequest, request: Request, response: Response):
     email = payload.email.lower().strip()
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="هذا البريد مسجّل مسبقاً")
-    role = payload.role if payload.role in ("candidate", "recruiter") else "candidate"
+    role = payload.role if payload.role in ROLES_PUBLIC else "candidate"
+
+    # Require consents for individual roles that go through verification
+    if role in ("candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"):
+        if not (payload.consent_privacy and payload.consent_ai_analysis and payload.consent_recording):
+            raise HTTPException(status_code=400, detail="يجب الموافقة على بنود الخصوصية وتحليل AI والتسجيل")
+
     user_id = str(uuid.uuid4())
     user_doc = {
         "id": user_id,
@@ -150,12 +184,39 @@ async def register(payload: RegisterRequest, response: Response):
         "name": payload.name.strip(),
         "role": role,
         "password_hash": hash_password(payload.password),
+        "status": "active",
+        "email_verified": False,  # MVP: skip email verification flow, can be added later
+        "linkedin_status": "not_provided",  # not_provided | connected | exception_pending | exception_approved
+        "profile_setup_complete": False,
         "created_at": now_utc().isoformat(),
     }
     await db.users.insert_one(user_doc)
+
+    # Record consents (audit trail)
+    consent_records = []
+    ip = request.client.host if request.client else "unknown"
+    ua = request.headers.get("user-agent", "")
+    for ctype, accepted in [
+        ("privacy", payload.consent_privacy),
+        ("ai_analysis", payload.consent_ai_analysis),
+        ("recording", payload.consent_recording),
+    ]:
+        consent_records.append({
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "consent_type": ctype,
+            "version": "v1",
+            "accepted": accepted,
+            "ip": ip,
+            "user_agent": ua,
+            "accepted_at": now_utc().isoformat(),
+        })
+    if consent_records:
+        await db.user_consents.insert_many(consent_records)
+
     token = create_access_token(user_id, email, role)
     response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=86400, path="/")
-    return {"id": user_id, "email": email, "name": user_doc["name"], "role": role, "token": token}
+    return {"id": user_id, "email": email, "name": user_doc["name"], "role": role, "token": token, "profile_setup_complete": False}
 
 
 @api_router.post("/auth/login")
@@ -172,6 +233,8 @@ async def login(payload: LoginRequest, response: Response):
         "name": user["name"],
         "role": user["role"],
         "token": token,
+        "profile_setup_complete": user.get("profile_setup_complete", False),
+        "linkedin_status": user.get("linkedin_status", "not_provided"),
     }
 
 
@@ -184,6 +247,301 @@ async def logout(response: Response):
 @api_router.get("/auth/me")
 async def auth_me(user: dict = Depends(get_current_user)):
     return user
+
+
+# -------------------- Specializations (public) --------------------
+@api_router.get("/specializations")
+async def list_specializations():
+    items = await db.specializations.find({}, {"_id": 0}).sort("order", 1).to_list(200)
+    return items
+
+
+# -------------------- Public Config --------------------
+PUBLIC_CONFIG_KEYS = {
+    "linkedin.experience_threshold_years",
+    "linkedin.exception_enabled",
+    "assessment.passing_score",
+    "assessment.question_count",
+    "assessment.time_per_question_sec",
+    "crs.weight.expert",
+    "crs.weight.ai_video",
+    "crs.weight.assessment",
+    "crs.threshold.passed",
+    "crs.threshold.needs_development",
+}
+
+
+@api_router.get("/config/public")
+async def get_public_config():
+    out = {}
+    for k in PUBLIC_CONFIG_KEYS:
+        out[k] = await get_config(db, k)
+    return out
+
+
+# -------------------- Profile Setup (Candidate-like roles) --------------------
+def _normalize_linkedin_url(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    url = url.strip()
+    if not url:
+        return None
+    # Basic validation
+    if "linkedin.com/" not in url.lower():
+        raise HTTPException(status_code=400, detail="رابط LinkedIn غير صحيح")
+    if not url.startswith("http"):
+        url = "https://" + url
+    return url
+
+
+async def _log_audit(actor_id: str, actor_role: str, action: str, target_type: str, target_id: str, payload: dict = None):
+    await db.audit_logs.insert_one({
+        "id": str(uuid.uuid4()),
+        "actor_id": actor_id,
+        "actor_role": actor_role,
+        "action": action,
+        "target_type": target_type,
+        "target_id": target_id,
+        "payload": payload or {},
+        "timestamp": now_utc().isoformat(),
+    })
+
+
+@api_router.post("/profile/setup")
+async def setup_profile(payload: ProfileSetupRequest, user: dict = Depends(get_current_user)):
+    role = user["role"]
+    if role not in ("candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"):
+        raise HTTPException(status_code=403, detail="هذا الدور لا يحتاج Profile Setup")
+
+    # Validate specialization
+    spec = await db.specializations.find_one({"code": payload.specialization_code})
+    if not spec:
+        raise HTTPException(status_code=400, detail="تخصص غير صحيح")
+    sub_valid = True
+    if payload.sub_specialization_code:
+        sub_codes = [s["code"] for s in spec.get("sub", [])]
+        sub_valid = payload.sub_specialization_code in sub_codes
+        if not sub_valid:
+            raise HTTPException(status_code=400, detail="تخصص فرعي غير صحيح")
+
+    if payload.experience_level not in ("entry", "mid", "senior", "executive"):
+        raise HTTPException(status_code=400, detail="مستوى خبرة غير صحيح")
+
+    # Evaluate LinkedIn policy
+    li_policy = await evaluate_linkedin_requirement(db, role, payload.years_experience)
+    linkedin_url = _normalize_linkedin_url(payload.linkedin_url)
+
+    if li_policy["required"] and not linkedin_url:
+        # Check if exception approved
+        u = await db.users.find_one({"id": user["id"]})
+        if u.get("linkedin_status") != "exception_approved":
+            return {
+                "ok": False,
+                "linkedin_required": True,
+                "reason": li_policy["reason"],
+                "can_request_exception": li_policy["can_request_exception"],
+                "message": "LinkedIn إلزامي لمستوى خبرتك. يمكنك ربطه أو طلب استثناء.",
+            }
+
+    # Save profile
+    profile_doc = {
+        "user_id": user["id"],
+        "specialization_code": payload.specialization_code,
+        "specialization_name_ar": spec["name_ar"],
+        "specialization_name_en": spec["name_en"],
+        "sub_specialization_code": payload.sub_specialization_code,
+        "experience_level": payload.experience_level,
+        "years_experience": payload.years_experience,
+        "languages": payload.languages,
+        "phone": payload.phone,
+        "linkedin_url": linkedin_url,
+        "linkedin_required": li_policy["required"],
+        "linkedin_requirement_reason": li_policy["reason"],
+        "updated_at": now_utc().isoformat(),
+    }
+    await db.candidate_profiles.update_one({"user_id": user["id"]}, {"$set": profile_doc}, upsert=True)
+
+    # Update user doc
+    new_li_status = "connected" if linkedin_url else ("exception_approved" if (await db.users.find_one({"id": user["id"]})).get("linkedin_status") == "exception_approved" else "not_provided")
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"profile_setup_complete": True, "linkedin_status": new_li_status}},
+    )
+
+    # Initialize/update verification record
+    existing_v = await db.verifications.find_one({"user_id": user["id"]})
+    if not existing_v:
+        await db.verifications.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "role": role,
+            "current_stage": "profile_setup_complete",
+            "started_at": now_utc().isoformat(),
+            "updated_at": now_utc().isoformat(),
+            "history": [{"stage": "profile_setup_complete", "at": now_utc().isoformat()}],
+        })
+    else:
+        await db.verifications.update_one(
+            {"user_id": user["id"]},
+            {"$set": {"current_stage": "profile_setup_complete", "updated_at": now_utc().isoformat()},
+             "$push": {"history": {"stage": "profile_setup_complete", "at": now_utc().isoformat()}}},
+        )
+
+    await _log_audit(user["id"], role, "profile_setup", "user", user["id"], {
+        "specialization": payload.specialization_code,
+        "experience_level": payload.experience_level,
+        "linkedin_provided": bool(linkedin_url),
+    })
+
+    return {"ok": True, "profile": profile_doc}
+
+
+@api_router.get("/profile/me")
+async def get_my_profile(user: dict = Depends(get_current_user)):
+    profile = await db.candidate_profiles.find_one({"user_id": user["id"]}, {"_id": 0})
+    verification = await db.verifications.find_one({"user_id": user["id"]}, {"_id": 0})
+    return {"profile": profile, "verification": verification, "user": user}
+
+
+@api_router.get("/profile/linkedin-policy")
+async def check_linkedin_policy(years_experience: int = 0, role: Optional[str] = None, user: dict = Depends(get_current_user)):
+    effective_role = role or user["role"]
+    result = await evaluate_linkedin_requirement(db, effective_role, years_experience)
+    return result
+
+
+# -------------------- Exception Requests --------------------
+@api_router.post("/exceptions/request")
+async def submit_exception_request(payload: ExceptionRequestBody, user: dict = Depends(get_current_user)):
+    # Check policy allows exceptions
+    enabled = await get_config(db, "linkedin.exception_enabled", True)
+    if not enabled:
+        raise HTTPException(status_code=403, detail="طلب الاستثناء غير مفعّل حالياً")
+
+    # Reject if already approved or pending
+    existing = await db.exception_requests.find_one({"user_id": user["id"], "status": {"$in": ["pending", "approved"]}})
+    if existing:
+        raise HTTPException(status_code=400, detail="لديك طلب نشط أو مقبول مسبقاً")
+
+    req_doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "user_email": user["email"],
+        "user_name": user["name"],
+        "role": user["role"],
+        "reason": payload.reason,
+        "supporting_urls": payload.supporting_urls,
+        "credibility_statement": payload.credibility_statement,
+        "status": "pending",
+        "submitted_at": now_utc().isoformat(),
+    }
+    await db.exception_requests.insert_one(req_doc)
+
+    # Update user's linkedin_status
+    await db.users.update_one({"id": user["id"]}, {"$set": {"linkedin_status": "exception_pending"}})
+
+    await _log_audit(user["id"], user["role"], "exception_requested", "user", user["id"], {"request_id": req_doc["id"]})
+    req_doc.pop("_id", None)
+    return req_doc
+
+
+@api_router.get("/exceptions/mine")
+async def my_exception_requests(user: dict = Depends(get_current_user)):
+    items = await db.exception_requests.find({"user_id": user["id"]}, {"_id": 0}).sort("submitted_at", -1).to_list(20)
+    return items
+
+
+# -------------------- Admin: Exception Approvals --------------------
+@api_router.get("/admin/exceptions")
+async def admin_list_exceptions(filter_status: Optional[str] = "pending", user: dict = Depends(require_role("admin"))):
+    q = {}
+    if filter_status and filter_status != "all":
+        q["status"] = filter_status
+    items = await db.exception_requests.find(q, {"_id": 0}).sort("submitted_at", 1).to_list(200)
+    return items
+
+
+@api_router.post("/admin/exceptions/{req_id}/decide")
+async def admin_decide_exception(req_id: str, payload: dict, user: dict = Depends(require_role("admin"))):
+    decision = payload.get("decision")  # approve | reject | request_info
+    notes = payload.get("notes", "")
+    if decision not in ("approve", "reject", "request_info"):
+        raise HTTPException(status_code=400, detail="قرار غير صحيح")
+
+    req = await db.exception_requests.find_one({"id": req_id})
+    if not req:
+        raise HTTPException(status_code=404, detail="الطلب غير موجود")
+    if req["status"] != "pending":
+        raise HTTPException(status_code=400, detail="الطلب تمت معالجته مسبقاً")
+
+    new_status = {"approve": "approved", "reject": "rejected", "request_info": "info_needed"}[decision]
+    await db.exception_requests.update_one(
+        {"id": req_id},
+        {"$set": {
+            "status": new_status,
+            "admin_id": user["id"],
+            "admin_notes": notes,
+            "decided_at": now_utc().isoformat(),
+        }},
+    )
+    # Update user's linkedin_status
+    if decision == "approve":
+        await db.users.update_one({"id": req["user_id"]}, {"$set": {"linkedin_status": "exception_approved"}})
+    elif decision == "reject":
+        await db.users.update_one({"id": req["user_id"]}, {"$set": {"linkedin_status": "exception_rejected"}})
+
+    await _log_audit(user["id"], "admin", f"exception_{decision}", "exception_request", req_id, {"notes": notes})
+    return {"ok": True, "new_status": new_status}
+
+
+# -------------------- Admin: Configuration Engine --------------------
+@api_router.get("/admin/config")
+async def admin_list_config(user: dict = Depends(require_role("admin"))):
+    items = await db.configurations.find({}, {"_id": 0}).sort("category", 1).to_list(500)
+    return items
+
+
+@api_router.put("/admin/config/{key:path}")
+async def admin_update_config(key: str, payload: dict, user: dict = Depends(require_role("admin"))):
+    value = payload.get("value")
+    if value is None:
+        raise HTTPException(status_code=400, detail="القيمة مطلوبة")
+    existing = await db.configurations.find_one({"key": key})
+    category = (existing or {}).get("category", "general")
+    description = (existing or {}).get("description", "")
+    await set_config(db, key, value, category, description)
+    await _log_audit(user["id"], "admin", "config_update", "configuration", key, {"new_value": value})
+    return {"ok": True, "key": key, "value": value}
+
+
+# -------------------- Admin: Verification Pipeline --------------------
+@api_router.get("/admin/verifications")
+async def admin_list_verifications(stage: Optional[str] = None, user: dict = Depends(require_role("admin"))):
+    q = {}
+    if stage:
+        q["current_stage"] = stage
+    pipeline = [
+        {"$match": q},
+        {"$lookup": {"from": "users", "localField": "user_id", "foreignField": "id", "as": "user"}},
+        {"$lookup": {"from": "candidate_profiles", "localField": "user_id", "foreignField": "user_id", "as": "profile"}},
+        {"$project": {
+            "_id": 0, "id": 1, "user_id": 1, "role": 1, "current_stage": 1,
+            "started_at": 1, "updated_at": 1,
+            "user": {"$arrayElemAt": ["$user", 0]},
+            "profile": {"$arrayElemAt": ["$profile", 0]},
+        }},
+        {"$project": {
+            "id": 1, "user_id": 1, "role": 1, "current_stage": 1,
+            "started_at": 1, "updated_at": 1,
+            "user_name": "$user.name", "user_email": "$user.email",
+            "specialization": "$profile.specialization_name_ar",
+            "experience_level": "$profile.experience_level",
+            "years_experience": "$profile.years_experience",
+            "linkedin_status": "$user.linkedin_status",
+        }},
+    ]
+    rows = await db.verifications.aggregate(pipeline).to_list(500)
+    return rows
 
 
 # -------------------- CV Analysis --------------------
@@ -667,6 +1025,47 @@ async def startup_event():
     await db.payment_transactions.create_index("session_id", unique=True)
     await db.interview_videos.create_index("candidate_id")
     await db.subscriptions.create_index("user_id")
+    await db.specializations.create_index("code", unique=True)
+    await db.configurations.create_index("key", unique=True)
+    await db.candidate_profiles.create_index("user_id", unique=True)
+    await db.verifications.create_index("user_id", unique=True)
+    await db.exception_requests.create_index("user_id")
+    await db.audit_logs.create_index([("timestamp", -1)])
+    await db.user_consents.create_index("user_id")
+
+    # Seed Specializations
+    spec_count = await db.specializations.count_documents({})
+    if spec_count == 0:
+        docs = []
+        for idx, spec in enumerate(SPECIALIZATIONS_SEED):
+            docs.append({
+                "id": str(uuid.uuid4()),
+                "code": spec["code"],
+                "name_ar": spec["name_ar"],
+                "name_en": spec["name_en"],
+                "sub": spec["sub"],
+                "order": idx,
+                "created_at": now_utc().isoformat(),
+            })
+        await db.specializations.insert_many(docs)
+        logger.info(f"Seeded {len(docs)} specializations")
+
+    # Seed Default Configurations
+    config_count = await db.configurations.count_documents({})
+    if config_count == 0:
+        docs = []
+        for cfg in DEFAULT_CONFIGS:
+            docs.append({
+                "id": str(uuid.uuid4()),
+                "key": cfg["key"],
+                "value": cfg["value"],
+                "category": cfg.get("category", "general"),
+                "description": cfg.get("description", ""),
+                "created_at": now_utc().isoformat(),
+            })
+        await db.configurations.insert_many(docs)
+        logger.info(f"Seeded {len(docs)} configurations")
+    invalidate_config_cache()  # ensure fresh reads
 
     admin_email = os.environ["ADMIN_EMAIL"].lower()
     admin_password = os.environ["ADMIN_PASSWORD"]

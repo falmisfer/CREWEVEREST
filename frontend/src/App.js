@@ -4,6 +4,9 @@ import { AuthProvider, useAuth } from "@/lib/auth";
 import Header from "@/components/Header";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
+import ProfileSetup from "@/pages/ProfileSetup";
+import ExceptionRequest from "@/pages/ExceptionRequest";
+import VerificationTracker from "@/pages/VerificationTracker";
 import Seeker from "@/pages/Seeker";
 import Advisory from "@/pages/Advisory";
 import BookingSuccess from "@/pages/BookingSuccess";
@@ -11,6 +14,8 @@ import Interviews from "@/pages/Interviews";
 import Subscription from "@/pages/Subscription";
 import Recruiter from "@/pages/Recruiter";
 import "@/App.css";
+
+const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
 
 function Protected({ children, roles }) {
   const { user, loading } = useAuth();
@@ -23,7 +28,13 @@ function Protected({ children, roles }) {
 
 function HomeRoute() {
   const { user } = useAuth();
-  if (user?.role === "recruiter") return <Navigate to="/recruiter" replace />;
+  // Recruiters → recruiter dashboard
+  if (user?.role === "employer" || user?.role === "recruiter") return <Navigate to="/recruiter" replace />;
+  // Individuals needing setup → setup
+  if (INDIVIDUAL_ROLES.has(user?.role) && !user?.profile_setup_complete) return <Navigate to="/setup" replace />;
+  // Individuals with setup complete → tracker
+  if (INDIVIDUAL_ROLES.has(user?.role)) return <Navigate to="/verification" replace />;
+  // Fallback: candidate-like CV page
   return <Seeker />;
 }
 
@@ -35,15 +46,19 @@ function Shell() {
         <Route path="/login" element={<Login />} />
         <Route path="/register" element={<Register />} />
         <Route path="/" element={<Protected><HomeRoute /></Protected>} />
+        <Route path="/setup" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><ProfileSetup /></Protected>} />
+        <Route path="/exception-request" element={<Protected roles={[...INDIVIDUAL_ROLES]}><ExceptionRequest /></Protected>} />
+        <Route path="/verification" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><VerificationTracker /></Protected>} />
+        <Route path="/cv" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><Seeker /></Protected>} />
         <Route path="/advisory" element={<Protected><Advisory /></Protected>} />
         <Route path="/booking/success" element={<Protected><BookingSuccess /></Protected>} />
-        <Route path="/interviews" element={<Protected roles={["candidate", "admin"]}><Interviews /></Protected>} />
-        <Route path="/subscription" element={<Protected roles={["recruiter", "admin"]}><Subscription /></Protected>} />
-        <Route path="/recruiter" element={<Protected roles={["recruiter", "admin"]}><Recruiter /></Protected>} />
+        <Route path="/interviews" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><Interviews /></Protected>} />
+        <Route path="/subscription" element={<Protected roles={["recruiter", "employer", "admin"]}><Subscription /></Protected>} />
+        <Route path="/recruiter" element={<Protected roles={["recruiter", "employer", "admin"]}><Recruiter /></Protected>} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <footer className="text-center text-xs text-slate-400 py-8" data-testid="footer">
-        CrewEverest — ذكاء المواهب · 2026
+        CREW EVEREST — ذكاء المواهب الموثّقة · 2026
       </footer>
     </div>
   );
