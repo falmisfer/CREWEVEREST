@@ -7,10 +7,10 @@ const STEPS = [
   { id: "profile_setup_complete", title: "إعداد الملف الشخصي", icon: FileText, href: "/setup" },
   { id: "cv_analyzed", title: "رفع وتحليل السيرة الذاتية", icon: FileText, href: "/cv" },
   { id: "assessment_completed", title: "التقييم الذكي التكيّفي", icon: ClipboardCheck, href: "/assessment" },
-  { id: "interview_scheduled", title: "حجز مقابلة الخبير", icon: Video, href: "/interviews" },
-  { id: "interview_completed", title: "المقابلة المسجّلة", icon: Video, href: "/interviews" },
-  { id: "under_review", title: "تحليل الذكاء الاصطناعي", icon: BrainCircuit, href: null },
-  { id: "verified", title: "الملف الموثّق + Verified Resume", icon: Award, href: "/verified-profile" },
+  { id: "interview_scheduled", title: "حجز مقابلة الخبير", icon: Video, href: "/book-interview" },
+  { id: "interview_completed", title: "تسجيل المقابلة", icon: Video, href: "/interviews" },
+  { id: "under_review", title: "معالجة AI + Career Readiness Score", icon: BrainCircuit, href: "/verified-profile" },
+  { id: "verified", title: "Verified Resume الموثّق", icon: Award, href: "/verified-profile" },
 ];
 
 export default function VerificationTracker() {

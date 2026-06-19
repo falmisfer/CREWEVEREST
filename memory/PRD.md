@@ -77,7 +77,21 @@ Trust infrastructure for human capital — a verification layer that turns profe
   - Admin queues + decide endpoints
 - Updated `/api/cv/analyze-deep`, `/api/assessments/*`, `/api/employers/register-stub`, `/api/training-providers/register-stub`, `/api/admin/corp-verifications*`
 
-### Cycle 3 — Interview + AI Analysis + CRS + Verified Resume PDF (pending)
+### Cycle 3 — Interview Booking + AI Analysis + CRS + Verified Resume (2026-06-19) ✅
+- **Interview Booking**: candidate selects expert + time slot (Sun-Thu, 3 slots/day). Auto-advances state to `interview_scheduled`.
+- **Interview Recording**: existing MediaRecorder flow now ties video upload to active booking → advances to `interview_completed`.
+- **AI Interview Analysis** (6 dimensions): content, communication, technical, leadership, problem_solving, consistency. Plus strengths[], red_flags[], summary. Uses CV + Assessment + Interview metadata as inputs.
+- **Career Readiness Score**: transparent 50/30/20 (expert/AI/assessment) with breakdown stored in `career_readiness_scores`. Decision tree: ≥80 = passed, 60-79 = needs_development, <60 = failed.
+- **Verified Resume**: PDF-style HTML rendered at `/api/verification/verified-resume-html` with:
+  - CREW EVEREST branded header (dark gradient + cyan accent)
+  - Career Readiness Score (large prominent)
+  - Verification ID code (format: `CE-YYYY-XXXX-YYYY`)
+  - QR code (embedded base64) linking to public `/verify/{token}` endpoint
+  - Verified skills (top 12)
+  - Score breakdown (50/30/20 with contributions)
+  - Issued + Expires dates (12 months default, configurable)
+- **End-to-end demo verified**: cv2@test.com → CRS 83.3 → CE-2026-4FAE-FA85 → Verified Resume rendered.
+- New endpoints: `/api/verification/book-interview`, `/api/verification/my-booking`, `/api/verification/mark-recording-complete`, `/api/verification/process`, `/api/verification/my-result`, `/api/verification/verified-resume-html`
 ### Cycle 4 — Admin Panel + E2E Testing + Demo (pending)
 
 ## Career Readiness Score Formula (configurable)

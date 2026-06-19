@@ -109,9 +109,16 @@ export default function Interviews() {
         prompt_text: activePrompt.prompt,
         duration_sec: String(elapsed),
       });
-      await api.post(`/interviews/upload?${params.toString()}`, fd, {
+      const { data: vid } = await api.post(`/interviews/upload?${params.toString()}`, fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
+      // If user has a verification booking — mark it as recorded
+      try {
+        const b = await api.get("/verification/my-booking");
+        if (b.data && b.data.id && b.data.status !== "recorded") {
+          await api.post("/verification/mark-recording-complete", { booking_id: b.data.id, video_id: vid.id });
+        }
+      } catch (_) {}
       await loadAll();
       closeCamera();
     } catch (err) {

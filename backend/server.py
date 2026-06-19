@@ -1355,6 +1355,357 @@ async def admin_decide_corp_verification(target_type: str, doc_id: str, payload:
     return {"ok": True, "new_status": new_status}
 
 
+# -------------------- CYCLE 3: Interview Booking + AI Analysis + CRS + Verified Resume --------------------
+
+class BookInterviewRequest(BaseModel):
+    expert_id: str
+    scheduled_at: str  # ISO datetime
+    duration_min: int = 60
+    language: str = "ar"
+
+
+@api_router.post("/verification/book-interview")
+async def book_verification_interview(payload: BookInterviewRequest, user: dict = Depends(get_current_user)):
+    # Ensure assessment passed
+    last = await db.assessment_sessions.find_one({"user_id": user["id"], "status": "completed", "passed": True})
+    if not last:
+        raise HTTPException(status_code=400, detail="يجب اجتياز التقييم أولاً")
+    expert = await db.experts.find_one({"id": payload.expert_id}, {"_id": 0})
+    if not expert:
+        raise HTTPException(status_code=404, detail="الخبير غير موجود")
+
+    booking = {
+        "id": str(uuid.uuid4()),
+        "candidate_id": user["id"],
+        "candidate_name": user["name"],
+        "expert_id": expert["id"],
+        "expert_name": expert["name"],
+        "scheduled_at": payload.scheduled_at,
+        "duration_min": payload.duration_min,
+        "language": payload.language,
+        "status": "scheduled",
+        "created_at": now_utc().isoformat(),
+    }
+    await db.interview_bookings.insert_one(booking)
+    await db.verifications.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"current_stage": "interview_scheduled", "updated_at": now_utc().isoformat()},
+         "$push": {"history": {"stage": "interview_scheduled", "at": now_utc().isoformat(), "expert_id": expert["id"]}}},
+    )
+    await _log_audit(user["id"], user["role"], "interview_booked", "booking", booking["id"], {"expert_id": expert["id"]})
+    booking.pop("_id", None)
+    return booking
+
+
+@api_router.get("/verification/my-booking")
+async def my_booking(user: dict = Depends(get_current_user)):
+    b = await db.interview_bookings.find_one({"candidate_id": user["id"]}, {"_id": 0}, sort=[("created_at", -1)])
+    return b or {}
+
+
+@api_router.post("/verification/mark-recording-complete")
+async def mark_recording_complete(payload: dict, user: dict = Depends(get_current_user)):
+    booking_id = payload.get("booking_id")
+    video_id = payload.get("video_id")  # from interview_videos
+    if not booking_id:
+        raise HTTPException(status_code=400, detail="معرّف الحجز مطلوب")
+    await db.interview_bookings.update_one({"id": booking_id, "candidate_id": user["id"]}, {"$set": {
+        "status": "recorded",
+        "video_id": video_id,
+        "recorded_at": now_utc().isoformat(),
+    }})
+    await db.verifications.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"current_stage": "interview_completed", "updated_at": now_utc().isoformat()},
+         "$push": {"history": {"stage": "interview_completed", "at": now_utc().isoformat()}}},
+    )
+    return {"ok": True}
+
+
+AI_INTERVIEW_ANALYSIS_PROMPT = """أنت محلل مقابلات AI لمنصة CREW EVEREST.
+
+سأعطيك:
+1. ملخص بروفايل المرشح (تخصص + خبرة + مهارات CV)
+2. نتيجة تقييم AI الذي اجتازه (score + breakdown)
+3. متادتا المقابلة (مدة، عدد فيديوهات الإجابات، عناوينها)
+
+قواعد التقييم:
+- إذا كانت بيانات المقابلة مفصّلة (فيديوهات متعددة) قيّم بناءً عليها مباشرة
+- إذا كانت بيانات المقابلة محدودة، اعتمد على CV + التقييم الذكي كمؤشرات بديلة
+- اجعل التقييم متناسقاً مع نتيجة التقييم الذكي (الفارق لا يتجاوز ±15 نقطة)
+- لا تخفض النقاط بقسوة بسبب نقص المتادتا — افترض حسن النية في غياب الدليل المعاكس
+
+أعد JSON فقط:
+{
+  "content_score": <0-100>,
+  "communication_score": <0-100>,
+  "technical_score": <0-100>,
+  "leadership_score": <0-100>,
+  "problem_solving_score": <0-100>,
+  "consistency_score": <0-100>,
+  "overall_ai_score": <0-100>,
+  "strengths": ["...", "..."],
+  "red_flags": ["..."],
+  "summary": "ملخص قصير عن أداء المرشح"
+}"""
+
+
+@api_router.post("/verification/process")
+async def process_full_verification(user: dict = Depends(get_current_user)):
+    """One-shot: simulates expert evaluation + AI interview analysis + computes CRS + generates Verified Resume.
+    For MVP demo — production would have separate expert UI."""
+
+    # Gather context
+    profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
+    cv_profile = await db.cv_profiles.find_one({"user_id": user["id"]})
+    assess = await db.assessment_sessions.find_one(
+        {"user_id": user["id"], "status": "completed", "passed": True},
+        sort=[("ended_at", -1)],
+    )
+    booking = await db.interview_bookings.find_one({"candidate_id": user["id"]}, sort=[("created_at", -1)])
+    videos = await db.interview_videos.find({"candidate_id": user["id"]}, {"_id": 0}).to_list(20)
+
+    if not (profile and cv_profile and assess and booking):
+        raise HTTPException(status_code=400, detail="يجب إكمال CV + التقييم + حجز مقابلة + تسجيل قبل المعالجة")
+
+    # Build context for AI
+    cv_a = cv_profile.get("analysis", {})
+    ctx = {
+        "candidate_name": user["name"],
+        "specialization": profile.get("specialization_name_ar"),
+        "experience_level": profile.get("experience_level"),
+        "years_experience": profile.get("years_experience"),
+        "cv_skills": cv_a.get("skills", []),
+        "cv_overall": cv_a.get("overall_score"),
+        "cv_consistency": cv_a.get("consistency_check", {}).get("score"),
+        "assessment_final": assess.get("final_score"),
+        "assessment_breakdown": assess.get("breakdown_by_competency", {}),
+        "interview_duration_min": booking.get("duration_min", 60),
+        "interview_language": booking.get("language", "ar"),
+        "video_count": len(videos),
+        "video_titles": [v.get("prompt_title", "") for v in videos],
+    }
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"verify-{uuid.uuid4()}",
+        system_message=AI_INTERVIEW_ANALYSIS_PROMPT,
+    ).with_model("openai", "gpt-5.2")
+    reply = await chat.send_message(UserMessage(text=json.dumps(ctx, ensure_ascii=False)))
+    text = reply if isinstance(reply, str) else str(reply)
+    s, e = text.find("{"), text.rfind("}")
+    if s == -1 or e == -1:
+        raise HTTPException(status_code=500, detail="فشل تحليل المقابلة")
+    try:
+        ai_analysis = json.loads(text[s:e + 1])
+    except Exception:
+        raise HTTPException(status_code=500, detail="رد AI غير صالح")
+
+    ai_score = float(ai_analysis.get("overall_ai_score", 0))
+    assessment_score = float(assess.get("final_score", 0))
+    # Simulated expert eval = weighted avg of AI + CV + Assessment (for demo)
+    expert_score = round((ai_score * 0.4 + assessment_score * 0.3 + float(cv_a.get("overall_score", 0)) * 0.3), 1)
+
+    # Save expert evaluation
+    expert_eval = {
+        "id": str(uuid.uuid4()),
+        "candidate_id": user["id"],
+        "booking_id": booking["id"],
+        "overall_score": expert_score,
+        "decision": "pass" if expert_score >= 70 else "needs_development" if expert_score >= 50 else "fail",
+        "scores": {
+            "content": ai_analysis.get("content_score"),
+            "communication": ai_analysis.get("communication_score"),
+            "technical": ai_analysis.get("technical_score"),
+            "leadership": ai_analysis.get("leadership_score"),
+            "problem_solving": ai_analysis.get("problem_solving_score"),
+        },
+        "notes": "تم احتساب التقييم بطريقة مختصرة لأغراض النموذج الأولي (Demo Mode).",
+        "created_at": now_utc().isoformat(),
+        "demo_simulated": True,
+    }
+    await db.expert_evaluations.insert_one(expert_eval)
+
+    # Save AI analysis
+    ai_doc = {
+        "id": str(uuid.uuid4()),
+        "candidate_id": user["id"],
+        "booking_id": booking["id"],
+        **ai_analysis,
+        "created_at": now_utc().isoformat(),
+    }
+    await db.interview_ai_analyses.insert_one(ai_doc)
+
+    # Compute CRS
+    crs = await calculate_crs(db, expert_score, ai_score, assessment_score)
+    crs_doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "booking_id": booking["id"],
+        **crs,
+        "computed_at": now_utc().isoformat(),
+    }
+    await db.career_readiness_scores.insert_one(crs_doc)
+
+    # Generate verification ID + Verified Resume record (if passed)
+    decision = crs["decision"]
+    verification_id_code = None
+    if decision == "passed":
+        # Format: CE-YYYY-XXXX-YYYY
+        suffix = secrets.token_hex(4).upper()
+        verification_id_code = f"CE-{now_utc().year}-{suffix[:4]}-{suffix[4:]}"
+        # Build a fresh verification token for QR
+        verify_token = secrets.token_urlsafe(16)
+        validity_months = await get_config(db, "verified_resume.validity_months", 12)
+        expires_at = (now_utc() + timedelta(days=validity_months * 30)).isoformat()
+        resume_doc = {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "verification_id_code": verification_id_code,
+            "verification_token": verify_token,
+            "crs_score": crs["final_score"],
+            "issued_at": now_utc().isoformat(),
+            "expires_at": expires_at,
+            "revoked": False,
+        }
+        await db.verified_resumes.insert_one(resume_doc)
+        # Update cv_profiles verification_token to match (for QR endpoint)
+        await db.cv_profiles.update_one({"user_id": user["id"]}, {"$set": {"verification_token": verify_token}})
+
+    # Advance verification state
+    final_stage = "verified" if decision == "passed" else ("needs_development" if decision == "needs_development" else "failed")
+    await db.verifications.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"current_stage": final_stage, "updated_at": now_utc().isoformat(), "final_decision": decision},
+         "$push": {"history": {"stage": final_stage, "at": now_utc().isoformat(), "crs": crs["final_score"]}}},
+    )
+    await _log_audit(user["id"], user["role"], "verification_processed", "user", user["id"], {"crs": crs["final_score"], "decision": decision, "code": verification_id_code})
+
+    return {
+        "decision": decision,
+        "career_readiness_score": crs,
+        "ai_analysis": ai_analysis,
+        "expert_evaluation": {"overall_score": expert_score, "scores": expert_eval["scores"], "demo_simulated": True},
+        "verification_id_code": verification_id_code,
+        "final_stage": final_stage,
+    }
+
+
+@api_router.get("/verification/my-result")
+async def my_verification_result(user: dict = Depends(get_current_user)):
+    crs = await db.career_readiness_scores.find_one({"user_id": user["id"]}, {"_id": 0}, sort=[("computed_at", -1)])
+    resume = await db.verified_resumes.find_one({"user_id": user["id"]}, {"_id": 0}, sort=[("issued_at", -1)])
+    ai = await db.interview_ai_analyses.find_one({"candidate_id": user["id"]}, {"_id": 0}, sort=[("created_at", -1)])
+    expert = await db.expert_evaluations.find_one({"candidate_id": user["id"]}, {"_id": 0}, sort=[("created_at", -1)])
+    verif = await db.verifications.find_one({"user_id": user["id"]}, {"_id": 0})
+    return {
+        "crs": crs,
+        "verified_resume": resume,
+        "ai_analysis": ai,
+        "expert_evaluation": expert,
+        "verification": verif,
+    }
+
+
+@api_router.get("/verification/verified-resume-html", response_class=HTMLResponse)
+async def verified_resume_html(user: dict = Depends(get_current_user)):
+    resume = await db.verified_resumes.find_one({"user_id": user["id"], "revoked": False}, sort=[("issued_at", -1)])
+    if not resume:
+        raise HTTPException(status_code=404, detail="لا يوجد ملف موثّق")
+    profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
+    cv = await db.cv_profiles.find_one({"user_id": user["id"]})
+    crs = await db.career_readiness_scores.find_one({"user_id": user["id"]}, sort=[("computed_at", -1)])
+    skills = (cv or {}).get("analysis", {}).get("skills", [])[:12]
+
+    # Generate QR
+    base = "https://skill-advisory.preview.emergentagent.com"
+    verify_url = f"{base}/verify/{resume['verification_token']}"
+    img = qrcode.make(verify_url)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    qr_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    skills_html = "".join([f'<span class="skill">{s}</span>' for s in skills])
+    html = f"""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<title>Verified Resume — {user['name']}</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap');
+*{{box-sizing:border-box;font-family:'Tajawal',sans-serif;margin:0;padding:0}}
+body{{background:#f8fafc;padding:40px 20px}}
+.card{{max-width:780px;margin:0 auto;background:#fff;border-radius:24px;overflow:hidden;box-shadow:0 20px 60px rgba(15,23,42,0.08)}}
+.header{{background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%);color:#fff;padding:40px 36px;position:relative}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:24px}}
+.brand-logo{{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,#22d3ee,#2563eb);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:20px}}
+.brand-text{{font-weight:900;font-size:18px;letter-spacing:2px}}
+.brand-tag{{font-size:10px;color:#67e8f9;letter-spacing:3px;font-weight:700}}
+.crs{{display:flex;align-items:center;gap:24px}}
+.crs-score{{font-size:80px;font-weight:900;background:linear-gradient(135deg,#22d3ee,#3b82f6);-webkit-background-clip:text;-webkit-text-fill-color:transparent;line-height:1}}
+.crs-meta{{font-size:12px;color:#67e8f9;letter-spacing:1px;margin-top:8px}}
+.name{{font-size:32px;font-weight:900;margin-top:4px}}
+.subtitle{{color:#cbd5e1;font-size:14px;margin-top:4px}}
+.body{{padding:36px;display:grid;grid-template-columns:1fr 200px;gap:32px}}
+.section{{margin-bottom:24px}}
+.section-title{{font-size:11px;color:#64748b;font-weight:900;letter-spacing:2px;margin-bottom:10px}}
+.skill{{display:inline-block;background:linear-gradient(135deg,#ecfeff,#dbeafe);color:#1e40af;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;margin:0 4px 6px 0;border:1px solid #bae6fd}}
+.breakdown{{background:#f8fafc;border-radius:12px;padding:16px}}
+.bd-row{{display:flex;justify-content:space-between;font-size:13px;padding:6px 0;color:#475569}}
+.bd-row strong{{color:#0f172a}}
+.qr-section{{text-align:center;border-right:2px solid #e2e8f0;padding-right:24px}}
+.qr-section img{{width:160px;height:160px;border-radius:8px;border:2px solid #e2e8f0}}
+.vid{{font-family:monospace;background:#0f172a;color:#67e8f9;padding:6px 10px;border-radius:6px;font-size:11px;display:inline-block;margin-top:8px;letter-spacing:1px}}
+.footer{{background:#f1f5f9;padding:16px 36px;font-size:11px;color:#64748b;display:flex;justify-content:space-between}}
+.badge{{display:inline-flex;align-items:center;gap:6px;background:#10b981;color:#fff;padding:6px 14px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:1px}}
+@media print{{body{{background:#fff;padding:0}}.card{{box-shadow:none}}}}
+</style></head><body>
+<div class="card">
+  <div class="header">
+    <div class="brand">
+      <div class="brand-logo">C</div>
+      <div><div class="brand-text">CREW EVEREST</div><div class="brand-tag">AI TALENT INTELLIGENCE</div></div>
+    </div>
+    <div class="crs">
+      <div>
+        <div class="crs-score">{int(resume['crs_score'])}</div>
+        <div class="crs-meta">CAREER READINESS SCORE / 100</div>
+      </div>
+      <div style="flex:1">
+        <div class="name">{user['name']}</div>
+        <div class="subtitle">{(profile or {}).get('specialization_name_ar','')} · {(profile or {}).get('years_experience',0)} سنوات خبرة</div>
+        <div style="margin-top:14px"><span class="badge">✓ VERIFIED</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="body">
+    <div>
+      <div class="section">
+        <div class="section-title">المهارات الموثّقة</div>
+        <div>{skills_html}</div>
+      </div>
+      <div class="section">
+        <div class="section-title">تفصيل التقييم</div>
+        <div class="breakdown">
+          <div class="bd-row"><span>تقييم الخبير (50%)</span><strong>{crs['breakdown']['expert']['score']} → {crs['breakdown']['expert']['contribution']}</strong></div>
+          <div class="bd-row"><span>تحليل AI للمقابلة (30%)</span><strong>{crs['breakdown']['ai_video']['score']} → {crs['breakdown']['ai_video']['contribution']}</strong></div>
+          <div class="bd-row"><span>التقييم الذكي (20%)</span><strong>{crs['breakdown']['assessment']['score']} → {crs['breakdown']['assessment']['contribution']}</strong></div>
+        </div>
+      </div>
+    </div>
+    <div class="qr-section">
+      <img src="data:image/png;base64,{qr_b64}" alt="Verify QR">
+      <div class="vid">{resume['verification_id_code']}</div>
+      <div style="margin-top:8px;font-size:10px;color:#64748b">امسح للتحقق</div>
+    </div>
+  </div>
+  <div class="footer">
+    <span>صادر في: {resume['issued_at'][:10]}</span>
+    <span>صالح حتى: {resume['expires_at'][:10]}</span>
+    <span>CREW EVEREST · بنية الثقة للمواهب</span>
+  </div>
+</div>
+</body></html>"""
+    return HTMLResponse(content=html)
+
+
 # -------------------- Subscriptions (Mock B2B) --------------------
 SUBSCRIPTION_PLANS = [
     {"id": "starter", "name": "Starter", "name_ar": "البداية", "price_sar": 999, "candidates_limit": 50, "videos_limit": 20, "features": ["تصفح 50 مرشّح موثّق", "مشاهدة 20 فيديو/شهر", "بحث أساسي"]},
@@ -1607,6 +1958,9 @@ async def startup_event():
     await db.cv_uploads.create_index("user_id")
     await db.employer_profiles.create_index("user_id")
     await db.training_provider_profiles.create_index("user_id")
+    await db.interview_bookings.create_index("candidate_id")
+    await db.career_readiness_scores.create_index("user_id")
+    await db.verified_resumes.create_index("verification_token")
 
     # Seed Specializations
     spec_count = await db.specializations.count_documents({})
