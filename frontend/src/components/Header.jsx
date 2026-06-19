@@ -8,10 +8,26 @@ export default function Header() {
   const loc = useLocation();
   const nav = useNavigate();
 
-  const onSeeker = loc.pathname === "/" || loc.pathname.startsWith("/seeker");
-  const onAdvisory = loc.pathname.startsWith("/advisory") || loc.pathname.startsWith("/booking");
+  const path = loc.pathname;
+  const tabBase = "px-4 py-3 text-sm font-bold border-b-2 transition-all duration-200 flex items-center gap-2 whitespace-nowrap";
 
-  const tabBase = "px-5 py-3 text-sm font-bold border-b-2 transition-all duration-200 flex items-center gap-2";
+  const candidateTabs = [
+    { to: "/", id: "seeker", label: "🎯 الباحثون عن عمل", match: (p) => p === "/" },
+    { to: "/interviews", id: "interviews", label: "🎥 فيديوهات المقابلة", match: (p) => p.startsWith("/interviews") },
+    { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") || p.startsWith("/booking") },
+  ];
+
+  const recruiterTabs = [
+    { to: "/recruiter", id: "recruiter", label: "👥 المرشحون الموثّقون", match: (p) => p === "/" || p.startsWith("/recruiter") },
+    { to: "/subscription", id: "subscription", label: "💼 خطط الشركات", match: (p) => p.startsWith("/subscription") },
+    { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") },
+  ];
+
+  const tabs = user?.role === "recruiter" ? recruiterTabs
+    : user?.role === "admin" ? [...candidateTabs, ...recruiterTabs.filter(t => t.id !== "advisory")]
+    : candidateTabs;
+
+  const roleLabel = user?.role === "admin" ? "مشرف" : user?.role === "recruiter" ? "موظف توظيف" : "مرشح";
 
   return (
     <header className="sticky top-0 z-40 bg-slate-900 text-white border-b border-slate-800 grain relative" data-testid="app-header">
@@ -33,15 +49,14 @@ export default function Header() {
                 <ShieldCheck className="w-3.5 h-3.5 text-cyan-300" />
                 <span data-testid="user-name">{user.name}</span>
                 <span className="text-cyan-300">·</span>
-                <span className="text-cyan-300">{user.role === "admin" ? "مشرف" : user.role === "recruiter" ? "موظف توظيف" : "مرشح"}</span>
+                <span className="text-cyan-300">{roleLabel}</span>
               </div>
               <button
                 onClick={async () => { await logout(); nav("/login"); }}
                 className="text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition-colors"
                 data-testid="logout-btn"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                خروج
+                <LogOut className="w-3.5 h-3.5" /> خروج
               </button>
             </>
           ) : (
@@ -53,22 +68,21 @@ export default function Header() {
       </div>
 
       {user && (
-        <div className="max-w-6xl mx-auto px-5 relative z-10">
+        <div className="max-w-6xl mx-auto px-5 relative z-10 overflow-x-auto">
           <div className="flex gap-1">
-            <Link
-              to="/"
-              data-testid="tab-seeker"
-              className={`${tabBase} ${onSeeker ? "border-cyan-400 text-cyan-300" : "border-transparent text-slate-400 hover:text-slate-200"}`}
-            >
-              <span>🎯</span> الباحثون عن عمل
-            </Link>
-            <Link
-              to="/advisory"
-              data-testid="tab-advisory"
-              className={`${tabBase} ${onAdvisory ? "border-cyan-400 text-cyan-300" : "border-transparent text-slate-400 hover:text-slate-200"}`}
-            >
-              <span>🧭</span> الإرشاد المهني
-            </Link>
+            {tabs.map((t) => {
+              const active = t.match(path);
+              return (
+                <Link
+                  key={t.id}
+                  to={t.to}
+                  data-testid={`tab-${t.id}`}
+                  className={`${tabBase} ${active ? "border-cyan-400 text-cyan-300" : "border-transparent text-slate-400 hover:text-slate-200"}`}
+                >
+                  {t.label}
+                </Link>
+              );
+            })}
           </div>
         </div>
       )}

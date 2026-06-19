@@ -29,6 +29,7 @@ from emergentintegrations.payments.stripe.checkout import (
     StripeCheckout,
     CheckoutSessionRequest,
 )
+from s3_service import upload_video, presigned_get_url, delete_video
 
 # -------------------- Setup --------------------
 JWT_ALGORITHM = "HS256"
@@ -425,6 +426,220 @@ async def my_bookings(user: dict = Depends(get_current_user)):
     return bookings
 
 
+# -------------------- Subscriptions (Mock B2B) --------------------
+SUBSCRIPTION_PLANS = [
+    {"id": "starter", "name": "Starter", "name_ar": "البداية", "price_sar": 999, "candidates_limit": 50, "videos_limit": 20, "features": ["تصفح 50 مرشّح موثّق", "مشاهدة 20 فيديو/شهر", "بحث أساسي"]},
+    {"id": "pro", "name": "Pro", "name_ar": "احترافي", "price_sar": 2499, "candidates_limit": -1, "videos_limit": -1, "features": ["مرشحون غير محدودين", "فيديوهات غير محدودة", "بحث AI متقدم", "تنبيهات مرشحين جدد"]},
+    {"id": "enterprise", "name": "Enterprise", "name_ar": "المؤسسات", "price_sar": 4999, "candidates_limit": -1, "videos_limit": -1, "features": ["كل ميزات Pro", "وصول API", "خبراء حصريون", "مدير حساب مخصص"]},
+]
+
+
+@api_router.get("/subscriptions/plans")
+async def list_plans():
+    return SUBSCRIPTION_PLANS
+
+
+@api_router.get("/subscriptions/me")
+async def my_subscription(user: dict = Depends(get_current_user)):
+    sub = await db.subscriptions.find_one({"user_id": user["id"], "active": True}, {"_id": 0})
+    return sub or {"active": False}
+
+
+@api_router.post("/subscriptions/subscribe")
+async def subscribe(payload: dict, user: dict = Depends(get_current_user)):
+    plan_id = payload.get("plan_id")
+    plan = next((p for p in SUBSCRIPTION_PLANS if p["id"] == plan_id), None)
+    if not plan:
+        raise HTTPException(status_code=400, detail="خطة غير صالحة")
+    if user["role"] not in ("recruiter", "admin"):
+        raise HTTPException(status_code=403, detail="الاشتراك للشركات فقط (Recruiter)")
+    # Mock: instantly activate for 30 days
+    await db.subscriptions.update_many({"user_id": user["id"]}, {"$set": {"active": False}})
+    sub_doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "plan_id": plan["id"],
+        "plan_name": plan["name"],
+        "plan_name_ar": plan["name_ar"],
+        "price_sar": plan["price_sar"],
+        "active": True,
+        "mock": True,
+        "created_at": now_utc().isoformat(),
+        "expires_at": (now_utc() + timedelta(days=30)).isoformat(),
+    }
+    await db.subscriptions.insert_one(sub_doc)
+    sub_doc.pop("_id", None)
+    return sub_doc
+
+
+async def require_active_subscription(user: dict = Depends(get_current_user)) -> dict:
+    if user["role"] == "admin":
+        return user
+    if user["role"] != "recruiter":
+        raise HTTPException(status_code=403, detail="هذه الميزة متاحة للشركات فقط")
+    sub = await db.subscriptions.find_one({"user_id": user["id"], "active": True})
+    if not sub:
+        raise HTTPException(status_code=402, detail="تحتاج اشتراك نشط لمشاهدة المرشحين")
+    return user
+
+
+# -------------------- Interview Videos --------------------
+INTERVIEW_PROMPTS_DEFAULT = [
+    {"id": "intro", "title": "التعريف بالنفس", "prompt": "قدّم نفسك خلال دقيقة: من أنت، خبرتك، وما الذي يميزك؟", "duration_sec": 60},
+    {"id": "strength", "title": "أبرز إنجاز مهني", "prompt": "اذكر أبرز إنجاز حققته في عملك وكيف أثّر على فريقك أو شركتك.", "duration_sec": 90},
+    {"id": "challenge", "title": "تحدي تقني", "prompt": "اشرح تحدياً تقنياً واجهته وكيف قمت بحله. ما الذي تعلمته منه؟", "duration_sec": 120},
+    {"id": "goals", "title": "الأهداف المستقبلية", "prompt": "ما هي خططك المهنية في السنوات الثلاث القادمة؟", "duration_sec": 60},
+    {"id": "teamwork", "title": "العمل ضمن فريق", "prompt": "صف موقفاً عملت فيه ضمن فريق متعدد الثقافات وكيف ساهمت في نجاحه.", "duration_sec": 90},
+]
+
+
+@api_router.get("/interviews/prompts")
+async def get_interview_prompts(user: dict = Depends(get_current_user)):
+    """Returns interview prompts. Personalized based on CV skill_gaps if available."""
+    prompts = list(INTERVIEW_PROMPTS_DEFAULT)
+    profile = await db.cv_profiles.find_one({"user_id": user["id"]}, {"_id": 0})
+    if profile and profile.get("analysis", {}).get("skill_gaps"):
+        for gap in profile["analysis"]["skill_gaps"][:2]:
+            prompts.append({
+                "id": f"gap_{gap['skill'].lower().replace(' ', '_')[:20]}",
+                "title": f"خبرتك في {gap['skill']}",
+                "prompt": f"بناءً على تحليل سيرتك الذاتية، تحدث عن خبرتك أو خطتك لتطوير مهارة {gap['skill']}.",
+                "duration_sec": 90,
+                "personalized": True,
+            })
+    return prompts
+
+
+@api_router.post("/interviews/upload")
+async def upload_interview_video(
+    file: UploadFile = File(...),
+    prompt_id: str = "intro",
+    prompt_title: str = "",
+    prompt_text: str = "",
+    duration_sec: int = 0,
+    user: dict = Depends(get_current_user),
+):
+    content = await file.read()
+    if len(content) > 100 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="حجم الفيديو أكبر من 100MB")
+    if len(content) < 1024:
+        raise HTTPException(status_code=400, detail="ملف الفيديو فارغ أو صغير جداً")
+    content_type = file.content_type or "video/webm"
+    try:
+        s3_key = upload_video(content, user["id"], content_type)
+    except Exception as e:
+        logger.error(f"S3 upload error: {e}")
+        raise HTTPException(status_code=500, detail="فشل رفع الفيديو إلى التخزين")
+    doc = {
+        "id": str(uuid.uuid4()),
+        "candidate_id": user["id"],
+        "candidate_name": user["name"],
+        "prompt_id": prompt_id,
+        "prompt_title": prompt_title or prompt_id,
+        "prompt_text": prompt_text,
+        "duration_sec": int(duration_sec or 0),
+        "s3_key": s3_key,
+        "size_bytes": len(content),
+        "content_type": content_type,
+        "status": "published",
+        "created_at": now_utc().isoformat(),
+    }
+    await db.interview_videos.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api_router.get("/interviews/mine")
+async def list_my_interviews(user: dict = Depends(get_current_user)):
+    items = await db.interview_videos.find({"candidate_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return items
+
+
+@api_router.get("/interviews/{video_id}/stream")
+async def stream_interview(video_id: str, user: dict = Depends(get_current_user)):
+    video = await db.interview_videos.find_one({"id": video_id}, {"_id": 0})
+    if not video:
+        raise HTTPException(status_code=404, detail="الفيديو غير موجود")
+    # Authorization: owner OR admin OR active-subscribed recruiter
+    if user["id"] != video["candidate_id"] and user["role"] != "admin":
+        if user["role"] != "recruiter":
+            raise HTTPException(status_code=403, detail="لا تملك صلاحية مشاهدة هذا الفيديو")
+        sub = await db.subscriptions.find_one({"user_id": user["id"], "active": True})
+        if not sub:
+            raise HTTPException(status_code=402, detail="تحتاج اشتراك نشط لمشاهدة الفيديوهات")
+    url = presigned_get_url(video["s3_key"], expires_in=3600)
+    return {"video_url": url, "expires_in": 3600, "video": video}
+
+
+@api_router.delete("/interviews/{video_id}")
+async def delete_interview(video_id: str, user: dict = Depends(get_current_user)):
+    video = await db.interview_videos.find_one({"id": video_id})
+    if not video:
+        raise HTTPException(status_code=404, detail="الفيديو غير موجود")
+    if video["candidate_id"] != user["id"] and user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="غير مصرح")
+    delete_video(video["s3_key"])
+    await db.interview_videos.delete_one({"id": video_id})
+    return {"ok": True}
+
+
+# -------------------- Recruiter Dashboard --------------------
+@api_router.get("/recruiter/candidates")
+async def recruiter_candidates(q: Optional[str] = None, user: dict = Depends(require_active_subscription)):
+    # Match candidates who have a CV profile AND at least one video
+    pipeline = [
+        {"$match": {"role": "candidate"}},
+        {"$lookup": {"from": "cv_profiles", "localField": "id", "foreignField": "user_id", "as": "profile"}},
+        {"$lookup": {"from": "interview_videos", "localField": "id", "foreignField": "candidate_id", "as": "videos"}},
+        {"$match": {"profile.0": {"$exists": True}}},
+        {"$project": {
+            "_id": 0,
+            "id": 1,
+            "name": 1,
+            "email": 1,
+            "profile": {"$arrayElemAt": ["$profile", 0]},
+            "videos_count": {"$size": "$videos"},
+        }},
+    ]
+    rows = await db.users.aggregate(pipeline).to_list(200)
+    # Optional filter by skill query
+    if q:
+        ql = q.lower()
+        rows = [
+            r for r in rows
+            if ql in (r.get("name", "") + " " + r.get("email", "") + " " + " ".join(r.get("profile", {}).get("analysis", {}).get("skills", []))).lower()
+        ]
+    # Clean & shape
+    out = []
+    for r in rows:
+        a = r.get("profile", {}).get("analysis", {}) or {}
+        out.append({
+            "id": r["id"],
+            "name": r["name"],
+            "email": r["email"],
+            "overall_score": a.get("overall_score"),
+            "skills": a.get("skills", [])[:8],
+            "summary": a.get("summary", ""),
+            "videos_count": r.get("videos_count", 0),
+        })
+    out.sort(key=lambda x: (x.get("overall_score") or 0), reverse=True)
+    return out
+
+
+@api_router.get("/recruiter/candidates/{user_id}")
+async def recruiter_candidate_detail(user_id: str, user: dict = Depends(require_active_subscription)):
+    candidate = await db.users.find_one({"id": user_id, "role": "candidate"}, {"_id": 0, "password_hash": 0})
+    if not candidate:
+        raise HTTPException(status_code=404, detail="المرشح غير موجود")
+    profile = await db.cv_profiles.find_one({"user_id": user_id}, {"_id": 0})
+    videos = await db.interview_videos.find({"candidate_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return {
+        "candidate": {"id": candidate["id"], "name": candidate["name"], "email": candidate["email"]},
+        "profile": profile,
+        "videos": videos,
+    }
+
+
 # -------------------- Root --------------------
 @api_router.get("/")
 async def root():
@@ -450,6 +665,8 @@ async def startup_event():
     await db.cv_profiles.create_index("verification_token")
     await db.experts.create_index("id", unique=True)
     await db.payment_transactions.create_index("session_id", unique=True)
+    await db.interview_videos.create_index("candidate_id")
+    await db.subscriptions.create_index("user_id")
 
     admin_email = os.environ["ADMIN_EMAIL"].lower()
     admin_password = os.environ["ADMIN_PASSWORD"]
