@@ -109,6 +109,45 @@ export default function Seeker() {
         </div>
       </div>
 
+      {/* Review extracted personal info (auto-populated from CV) */}
+      {a?.personal_info && (
+        <div className="bg-gradient-to-br from-emerald-50 to-cyan-50 rounded-2xl p-5 border border-emerald-200 mb-5" data-testid="extracted-info-card">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-black text-emerald-900 text-sm flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4" /> تم استخراج بياناتك تلقائيّاً — راجعها وعدّلها إن لزم
+            </h3>
+            <Link to="/setup" className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 underline" data-testid="edit-profile-link">
+              تعديل الملف الشخصي
+            </Link>
+          </div>
+          <div className="grid sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <InfoCell label="الاسم" value={a.personal_info.full_name} testid="ext-name" />
+            <InfoCell label="المسمى" value={a.personal_info.headline} testid="ext-headline" />
+            <InfoCell label="البريد" value={a.personal_info.email} testid="ext-email" dir="ltr" />
+            <InfoCell label="الهاتف" value={a.personal_info.phone} testid="ext-phone" dir="ltr" />
+            <InfoCell label="الموقع" value={a.personal_info.location} testid="ext-location" />
+            <InfoCell label="التخصص" value={a.specialization_guess?.main_area_ar} sub={a.specialization_guess?.sub_area_ar} testid="ext-spec" />
+            <InfoCell label="سنوات الخبرة" value={a.years_experience != null ? `${a.years_experience} سنة` : null} sub={a.experience_level} testid="ext-years" />
+            <InfoCell
+              label="اللغات"
+              value={(a.skills_categorized?.languages || []).map((l) => typeof l === "string" ? l : `${l.name} (${l.proficiency})`).join(" · ") || null}
+              testid="ext-languages"
+            />
+          </div>
+          {a.skills_categorized?.certifications?.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-emerald-200">
+              <div className="text-[11px] font-bold text-emerald-800 mb-1.5">الشهادات والاعتمادات</div>
+              <div className="flex flex-wrap gap-2" data-testid="ext-certs">
+                {a.skills_categorized.certifications.map((c, i) => {
+                  const txt = typeof c === "string" ? c : [c.name, c.issuer, c.year].filter(Boolean).join(" · ");
+                  return <span key={i} className="text-[11px] bg-white text-emerald-800 px-2.5 py-1 rounded-full border border-emerald-200 font-bold">{txt}</span>;
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Skills + QR */}
       <div className="grid md:grid-cols-3 gap-5">
         <div className="bg-white rounded-2xl p-6 border border-slate-200 md:col-span-2 shadow-sm">
@@ -221,6 +260,16 @@ function ScoreBar({ label, value, color }) {
       <div className="h-2 bg-slate-100 rounded-full overflow-hidden progress-track">
         <div className={`h-full bg-gradient-to-r ${color} rounded-full transition-all duration-700`} style={{ width: value != null ? `${v}%` : "0%" }} />
       </div>
+    </div>
+  );
+}
+
+function InfoCell({ label, value, sub, testid, dir }) {
+  return (
+    <div className="bg-white rounded-xl p-2.5 border border-emerald-100" data-testid={testid}>
+      <div className="text-[10px] text-emerald-700 font-bold mb-0.5">{label}</div>
+      <div className="text-sm font-bold text-slate-900 truncate" dir={dir} title={value || ""}>{value || <span className="text-slate-300">—</span>}</div>
+      {sub && <div className="text-[10px] text-slate-500 mt-0.5 truncate">{sub}</div>}
     </div>
   );
 }

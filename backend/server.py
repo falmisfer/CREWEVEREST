@@ -546,19 +546,11 @@ async def admin_list_verifications(stage: Optional[str] = None, user: dict = Dep
 
 # -------------------- CV Analysis --------------------
 def extract_text_from_upload(filename: str, content: bytes) -> str:
-    name = filename.lower()
-    try:
-        if name.endswith(".pdf"):
-            reader = PdfReader(io.BytesIO(content))
-            return "\n".join((page.extract_text() or "") for page in reader.pages)
-        elif name.endswith(".docx"):
-            doc = DocxDocument(io.BytesIO(content))
-            return "\n".join(p.text for p in doc.paragraphs)
-        elif name.endswith(".txt"):
-            return content.decode("utf-8", errors="ignore")
-    except Exception as e:
-        logger.error(f"CV extract error: {e}")
-    return ""
+    """Legacy single-string interface (used by /cv/analyze).
+    Uses multi-engine fallback (PyMuPDF → pdfplumber → pypdf for PDFs)."""
+    from cv_extractor import extract_cv_text
+    text, _engine = extract_cv_text(filename or "", content)
+    return text
 
 
 CV_SYSTEM_PROMPT = """أنت محلل ذكاء اصطناعي متخصص في تحليل السير الذاتية باللغة العربية والإنجليزية لمنصة CrewEverest.
@@ -581,7 +573,14 @@ CV_SYSTEM_PROMPT = """أنت محلل ذكاء اصطناعي متخصص في ت
 
 async def analyze_cv_with_ai(cv_text: str) -> dict:
     if not cv_text.strip():
-        raise HTTPException(status_code=400, detail="لم يتم العثور على نص في الملف")
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "تعذّر استخراج النص من الملف. قد يكون ملف PDF عبارة عن صور ممسوحة "
+                "أو محمياً بكلمة مرور. حاول الرفع بصيغة DOCX أو أعد حفظ PDF "
+                "بنص قابل للنسخ."
+            ),
+        )
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
         session_id=f"cv-{uuid.uuid4()}",
@@ -813,26 +812,46 @@ async def my_bookings(user: dict = Depends(get_current_user)):
 # -------------------- Enhanced CV Analysis with Consistency Check --------------------
 CV_DEEP_PROMPT = """أنت محلل ذكاء اصطناعي خبير لمنصة CREW EVEREST لتقييم السير الذاتية بدقة.
 
-مهمتك: استخراج بنية معمارية كاملة من السيرة الذاتية، وإجراء فحص اتساق مع بيانات LinkedIn المقدمة.
+مهمتك: استخراج بنية معمارية كاملة من السيرة الذاتية (PDF أو DOCX)، وإجراء فحص اتساق مع بيانات LinkedIn المقدمة، وتعبئة الحقول الأساسية للملف الشخصي تلقائيّاً (يستطيع المرشّح مراجعتها وتعديلها).
 
-أعد JSON صالحاً فقط بهذا الشكل تماماً:
+أعد JSON صالحاً فقط بهذا الشكل تماماً (إذا لم تجد قيمة لحقل اتركه فارغاً أو null — لا تخترع شيئاً):
 {
+  "personal_info": {
+    "full_name": "الاسم الكامل كما يظهر في السيرة",
+    "email": "البريد الإلكتروني (إن وُجد)",
+    "phone": "رقم الهاتف (إن وُجد)",
+    "location": "المدينة/الدولة (إن وُجدت)",
+    "linkedin": "رابط LinkedIn (إن وُجد في السيرة)",
+    "headline": "المسمى المهني الحالي مثل Senior Backend Engineer"
+  },
+  "specialization_guess": {
+    "main_area_ar": "مجال رئيسي بالعربية مثل التقنية / التسويق / المالية / الصحة / التعليم",
+    "sub_area_ar": "تخصص فرعي بالعربية مثل هندسة Backend / تطوير الواجهات / تحليل البيانات",
+    "confidence": <0-100>
+  },
+  "years_experience": <عدد سنوات الخبرة الفعلية كرقم صحيح>,
+  "experience_level": "junior|mid|senior|expert  (junior=0-2, mid=3-5, senior=6-10, expert=11+)",
   "overall_score": <0-100>,
   "technical_score": <0-100>,
   "experience_score": <0-100>,
   "soft_skills_score": <0-100>,
-  "skills": ["مهارة1", ...],
+  "skills": ["مهارة1", "..."],
   "skills_categorized": {
-    "technical": [...],
-    "soft": [...],
-    "languages": [...],
-    "certifications": [...]
+    "technical": ["..."],
+    "soft": ["..."],
+    "languages": [
+      {"name": "العربية", "proficiency": "native|fluent|intermediate|basic"},
+      {"name": "English", "proficiency": "native|fluent|intermediate|basic"}
+    ],
+    "certifications": [
+      {"name": "...", "issuer": "...", "year": "..."}
+    ]
   },
   "work_experience": [
-    {"title": "...", "company": "...", "duration": "...", "description": "..."}
+    {"title": "...", "company": "...", "start": "YYYY-MM أو YYYY", "end": "YYYY-MM أو YYYY أو 'حتى الآن'", "duration": "...", "description": "..."}
   ],
   "education": [
-    {"degree": "...", "institution": "...", "year": "..."}
+    {"degree": "...", "institution": "...", "field": "...", "year": "..."}
   ],
   "skill_gaps": [
     {"skill": "...", "demand_percent": <0-100>, "reason": "..."}
@@ -845,25 +864,37 @@ CV_DEEP_PROMPT = """أنت محلل ذكاء اصطناعي خبير لمنصة 
     "notes": "ملاحظات"
   }
 }
-كن دقيقاً جداً وحياديًا. لا تخترع معلومات."""
+كن دقيقاً جداً وحياديًا. لا تخترع معلومات. إذا كانت السيرة قصيرة أو ينقصها قسم، فاجعل الحقل المطابق فارغاً ولا تُكمل من خيالك."""
 
 
 @api_router.post("/cv/analyze-deep")
 async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    """Enhanced CV analysis with LinkedIn consistency check."""
+    """Enhanced CV analysis with LinkedIn consistency check + auto-populate profile.
+
+    Supports PDF (PyMuPDF → pdfplumber → pypdf cascade) and DOCX equally well."""
+    from cv_extractor import extract_cv_text
+
     content = await file.read()
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="حجم الملف أكبر من 5MB")
-    text = extract_text_from_upload(file.filename or "cv.pdf", content)
+    fname = file.filename or "cv.pdf"
+    text, engine = extract_cv_text(fname, content)
     if not text.strip():
-        raise HTTPException(status_code=400, detail="لم يتم العثور على نص في الملف")
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "تعذّر استخراج النص من الملف. قد يكون ملف PDF عبارة عن صور ممسوحة "
+                "(scanned) أو محمياً بكلمة مرور. حاول الرفع بصيغة DOCX، أو أعد حفظ "
+                "PDF باستخدام محرر يدعم النص القابل للنسخ."
+            ),
+        )
 
     # Get LinkedIn URL from profile (if any)
     profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
     linkedin_url = (profile or {}).get("linkedin_url", "غير متوفر")
 
-    prompt = f"""السيرة الذاتية:
-{text[:8000]}
+    prompt = f"""السيرة الذاتية (نوع الملف: {fname.rsplit('.', 1)[-1].upper() if '.' in fname else 'unknown'}، محرك الاستخراج: {engine}):
+{text[:12000]}
 
 بيانات LinkedIn (إن وجدت): {linkedin_url}
 
@@ -886,17 +917,55 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
     except Exception:
         raise HTTPException(status_code=500, detail="استجابة الذكاء الاصطناعي غير صالحة")
 
+    # ----- Auto-populate candidate profile (review-and-edit) -----
+    personal = analysis.get("personal_info") or {}
+    spec_guess = analysis.get("specialization_guess") or {}
+    yrs = analysis.get("years_experience")
+    exp_level = analysis.get("experience_level")
+
+    profile_patch = {}
+    if isinstance(yrs, (int, float)) and yrs >= 0 and not (profile or {}).get("years_experience"):
+        profile_patch["years_experience"] = int(yrs)
+    if exp_level in {"junior", "mid", "senior", "expert"} and not (profile or {}).get("experience_level"):
+        profile_patch["experience_level"] = exp_level
+    if spec_guess.get("main_area_ar") and not (profile or {}).get("specialization_name_ar"):
+        profile_patch["specialization_name_ar"] = spec_guess.get("main_area_ar")
+    if spec_guess.get("sub_area_ar"):
+        profile_patch.setdefault("sub_specialization_ar", spec_guess.get("sub_area_ar"))
+    # Languages
+    cats = (analysis.get("skills_categorized") or {})
+    langs = cats.get("languages") or []
+    if isinstance(langs, list) and langs:
+        profile_patch["languages"] = langs
+    # Personal info on profile (for display only — user still controls account name/email)
+    if personal.get("headline"):
+        profile_patch["headline"] = personal.get("headline")
+    if personal.get("location"):
+        profile_patch["location"] = personal.get("location")
+    if personal.get("phone"):
+        profile_patch["phone"] = personal.get("phone")
+    if profile_patch:
+        profile_patch["updated_at"] = now_utc().isoformat()
+        profile_patch["auto_populated_from_cv"] = True
+        await db.candidate_profiles.update_one(
+            {"user_id": user["id"]},
+            {"$set": profile_patch},
+            upsert=True,
+        )
+
     # Save as cv_profile (existing collection) + new cv_upload (versioned)
     verification_token = secrets.token_urlsafe(16)
     await db.cv_profiles.update_one(
         {"user_id": user["id"]},
         {"$set": {
             "user_id": user["id"],
-            "filename": file.filename,
+            "filename": fname,
             "analysis": analysis,
             "verified": True,
             "verification_token": verification_token,
             "updated_at": now_utc().isoformat(),
+            "extractor_engine": engine,
+            "extracted_chars": len(text),
         }},
         upsert=True,
     )
@@ -906,8 +975,10 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
         "version": version,
-        "filename": file.filename,
+        "filename": fname,
         "size_bytes": len(content),
+        "extractor_engine": engine,
+        "extracted_chars": len(text),
         "uploaded_at": now_utc().isoformat(),
     })
 
@@ -917,8 +988,17 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
         {"$set": {"current_stage": "cv_analyzed", "updated_at": now_utc().isoformat()},
          "$push": {"history": {"stage": "cv_analyzed", "at": now_utc().isoformat()}}},
     )
-    await _log_audit(user["id"], user["role"], "cv_analyzed", "user", user["id"], {"filename": file.filename})
-    return {"analysis": analysis, "verification_token": verification_token, "version": version}
+    await _log_audit(user["id"], user["role"], "cv_analyzed", "user", user["id"],
+                     {"filename": fname, "engine": engine, "chars": len(text)})
+    return {
+        "analysis": analysis,
+        "verification_token": verification_token,
+        "version": version,
+        "extractor_engine": engine,
+        "extracted_chars": len(text),
+        "profile_auto_populated": bool(profile_patch),
+        "profile_patch": profile_patch,
+    }
 
 
 # -------------------- Adaptive Assessment Engine --------------------

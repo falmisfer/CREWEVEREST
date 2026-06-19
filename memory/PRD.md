@@ -39,18 +39,26 @@ CV deep extraction (skills/experience/education/certs) + LinkedIn consistency, C
 Interview Booking (Sun–Thu, 3 slots/day), MediaRecorder Interview Room, AI Interview Analysis (6 dimensions + strengths/red_flags/summary), CRS engine (50/30/20), Verified Resume HTML with branded header, CRS, Verification ID `CE-YYYY-XXXX-YYYY`, QR code, skills, score breakdown, expiry.
 
 ### Cycle 4 — Admin Panel + Public Verification + E2E ✅ (2026-06-19)
-- **Admin Panel `/admin`** with 6 tabs:
-  - Overview: 8 metric cards (users, candidates, in-progress, passed, resumes issued, assessments, pending exceptions, pending corp)
-  - Pipeline: candidate verification table (specialization, experience, LinkedIn, stage, updated_at)
-  - Exceptions: filters (pending/approved/rejected/all) + approve/reject with notes
-  - Corp Verifications: employer / training-provider toggle + approve/reject + signal breakdown
-  - Config: editable list of all 24 policy keys (live save)
-  - Audit Logs: latest sensitive actions
-- **Public Verification page `/verify/:token`** (no auth required) — renders candidate name, CRS, Verification ID, skills, validity, CRS breakdown
-- **Enhanced `/api/verify/{token}`** — returns full verified resume info; handles revoked/legacy/invalid states
-- **Fixed hardcoded URL** in `/api/verification/verified-resume-html` (now uses `request.base_url`)
-- **E2E verified**: cv2@test.com → CRS 83.3 → `CE-2026-4FAE-FA85` → Public verify page renders perfectly
-- Frontend testing 14/14 PASS (iteration_4.json); Backend testing 20/24 PASS (iteration_3.json — 4 test-script issues only, not product bugs)
+- **Admin Panel `/admin`** with 6 tabs (Overview / Pipeline / Exceptions / Corp / Config / Audit)
+- **Public Verification page `/verify/:token`** (no auth required) — renders full verified-resume card
+- **Enhanced `/api/verify/{token}`** + fixed hardcoded URL in verified-resume HTML
+- Frontend testing 14/14 PASS · Backend testing 20/24 PASS
+
+### Cycle 5 — Robust PDF/DOCX Extraction + Profile Auto-Population ✅ (2026-06-19)
+Critical fix: PDF resumes are now reliably parsed using a 3-engine cascade.
+- **Multi-engine PDF extractor** (`/app/backend/cv_extractor.py`):
+  - PyMuPDF (fitz) primary — best general/Arabic/RTL/multi-column
+  - pdfplumber secondary — best for tables
+  - pypdf fallback
+  - Picks the engine that returned the longest text (most-complete)
+  - Detects PDF/DOCX by magic bytes when extension is missing
+  - Returns helpful 422 with bilingual guidance when input is image-only/scanned/password-protected
+- **DOCX extraction** now also reads table cells (common in CV templates)
+- **Deep CV prompt extended** to extract: `personal_info` (name, email, phone, location, linkedin, headline), `specialization_guess` (main_area_ar, sub_area_ar, confidence), `years_experience`, `experience_level`, `skills_categorized.languages` (with proficiency), `skills_categorized.certifications` (with issuer + year), `work_experience` (with start/end/duration)
+- **Auto-population** of `candidate_profiles`: years_experience, experience_level, specialization_name_ar, sub_specialization_ar, languages, headline, location, phone — flagged with `auto_populated_from_cv=true`
+- **Review-and-Edit UI** on `/cv` page: new "extracted-info-card" shows all extracted personal info, specialization, years, languages, certifications with a link to `/setup` for corrections
+- **Both PDF and DOCX produce identical workflow + extraction quality** — proven by E2E tests
+- Tests: `tests/test_cv_extractor.py` (4/4 PASS), `tests/test_cv_api_pdf_docx.py` (4/4 PASS end-to-end via real API)
 
 ## Out of Scope (deferred — P1/P2/P3)
 - **P1**: Employer & Training-Provider Registration UI (backend scaffold ready); AWS Chime SDK live video (replaces MediaRecorder); 8-min Interview Highlights auto-gen.
