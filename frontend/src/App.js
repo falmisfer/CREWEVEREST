@@ -17,6 +17,7 @@ import Assessment from "@/pages/Assessment";
 import InterviewBooking from "@/pages/InterviewBooking";
 import VerifiedProfile from "@/pages/VerifiedProfile";
 import AdminPanel from "@/pages/AdminPanel";
+import PublicVerification from "@/pages/PublicVerification";
 import "@/App.css";
 
 const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
@@ -49,6 +50,7 @@ function Shell() {
       <Routes>
         <Route path="/login" element={<Login />} />
         <Route path="/register" element={<Register />} />
+        <Route path="/verify/:token" element={<PublicVerification />} />
         <Route path="/" element={<Protected><HomeRoute /></Protected>} />
         <Route path="/setup" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><ProfileSetup /></Protected>} />
         <Route path="/exception-request" element={<Protected roles={[...INDIVIDUAL_ROLES]}><ExceptionRequest /></Protected>} />

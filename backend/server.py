@@ -650,13 +650,37 @@ async def get_qr_code(user: dict = Depends(get_current_user), request: Request =
 
 @api_router.get("/verify/{token}")
 async def verify_profile(token: str):
+    # First try the Verified Resume (Cycle 3 model) — official source of truth
+    resume = await db.verified_resumes.find_one({"verification_token": token}, {"_id": 0})
+    if resume:
+        if resume.get("revoked"):
+            return {"valid": False, "reason": "revoked", "verification_id_code": resume.get("verification_id_code")}
+        user = await db.users.find_one({"id": resume["user_id"]}, {"_id": 0, "password_hash": 0})
+        candidate_profile = await db.candidate_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
+        cv = await db.cv_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
+        crs = await db.career_readiness_scores.find_one({"user_id": resume["user_id"]}, {"_id": 0}, sort=[("computed_at", -1)])
+        skills = (cv or {}).get("analysis", {}).get("skills", [])[:12]
+        return {
+            "valid": True,
+            "verification_id_code": resume.get("verification_id_code"),
+            "crs_score": resume.get("crs_score"),
+            "issued_at": resume.get("issued_at"),
+            "expires_at": resume.get("expires_at"),
+            "user": {"name": user["name"], "role": user["role"]} if user else None,
+            "specialization": (candidate_profile or {}).get("specialization_name_ar"),
+            "experience_level": (candidate_profile or {}).get("experience_level"),
+            "years_experience": (candidate_profile or {}).get("years_experience"),
+            "skills": skills,
+            "crs_breakdown": (crs or {}).get("breakdown"),
+        }
+    # Fallback to legacy cv_profiles token (older flow)
     profile = await db.cv_profiles.find_one({"verification_token": token})
     if not profile:
         raise HTTPException(status_code=404, detail="رمز التحقق غير صالح")
     user = await db.users.find_one({"id": profile["user_id"]}, {"_id": 0, "password_hash": 0})
     profile.pop("_id", None)
     profile.pop("user_id", None)
-    return {"profile": profile, "user": {"name": user["name"], "email": user["email"], "role": user["role"]} if user else None}
+    return {"valid": True, "legacy": True, "profile": profile, "user": {"name": user["name"], "email": user["email"], "role": user["role"]} if user else None}
 
 
 # -------------------- Experts --------------------
@@ -1608,7 +1632,7 @@ async def my_verification_result(user: dict = Depends(get_current_user)):
 
 
 @api_router.get("/verification/verified-resume-html", response_class=HTMLResponse)
-async def verified_resume_html(user: dict = Depends(get_current_user)):
+async def verified_resume_html(user: dict = Depends(get_current_user), request: Request = None):
     resume = await db.verified_resumes.find_one({"user_id": user["id"], "revoked": False}, sort=[("issued_at", -1)])
     if not resume:
         raise HTTPException(status_code=404, detail="لا يوجد ملف موثّق")
@@ -1617,8 +1641,8 @@ async def verified_resume_html(user: dict = Depends(get_current_user)):
     crs = await db.career_readiness_scores.find_one({"user_id": user["id"]}, sort=[("computed_at", -1)])
     skills = (cv or {}).get("analysis", {}).get("skills", [])[:12]
 
-    # Generate QR
-    base = "https://skill-advisory.preview.emergentagent.com"
+    # Generate QR pointing at the public verify page (frontend URL)
+    base = os.environ.get("PUBLIC_BASE_URL") or (str(request.base_url).rstrip("/") if request else "")
     verify_url = f"{base}/verify/{resume['verification_token']}"
     img = qrcode.make(verify_url)
     buf = io.BytesIO()
