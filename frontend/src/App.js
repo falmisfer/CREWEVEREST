@@ -13,6 +13,7 @@ import BookingSuccess from "@/pages/BookingSuccess";
 import Interviews from "@/pages/Interviews";
 import Subscription from "@/pages/Subscription";
 import Recruiter from "@/pages/Recruiter";
+import Assessment from "@/pages/Assessment";
 import "@/App.css";
 
 const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
@@ -50,6 +51,7 @@ function Shell() {
         <Route path="/exception-request" element={<Protected roles={[...INDIVIDUAL_ROLES]}><ExceptionRequest /></Protected>} />
         <Route path="/verification" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><VerificationTracker /></Protected>} />
         <Route path="/cv" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><Seeker /></Protected>} />
+        <Route path="/assessment" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><Assessment /></Protected>} />
         <Route path="/advisory" element={<Protected><Advisory /></Protected>} />
         <Route path="/booking/success" element={<Protected><BookingSuccess /></Protected>} />
         <Route path="/interviews" element={<Protected roles={[...INDIVIDUAL_ROLES, "admin"]}><Interviews /></Protected>} />

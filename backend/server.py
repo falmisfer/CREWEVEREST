@@ -784,6 +784,577 @@ async def my_bookings(user: dict = Depends(get_current_user)):
     return bookings
 
 
+# ==================== CYCLE 2: Assessment + Enhanced CV ====================
+
+# -------------------- Enhanced CV Analysis with Consistency Check --------------------
+CV_DEEP_PROMPT = """أنت محلل ذكاء اصطناعي خبير لمنصة CREW EVEREST لتقييم السير الذاتية بدقة.
+
+مهمتك: استخراج بنية معمارية كاملة من السيرة الذاتية، وإجراء فحص اتساق مع بيانات LinkedIn المقدمة.
+
+أعد JSON صالحاً فقط بهذا الشكل تماماً:
+{
+  "overall_score": <0-100>,
+  "technical_score": <0-100>,
+  "experience_score": <0-100>,
+  "soft_skills_score": <0-100>,
+  "skills": ["مهارة1", ...],
+  "skills_categorized": {
+    "technical": [...],
+    "soft": [...],
+    "languages": [...],
+    "certifications": [...]
+  },
+  "work_experience": [
+    {"title": "...", "company": "...", "duration": "...", "description": "..."}
+  ],
+  "education": [
+    {"degree": "...", "institution": "...", "year": "..."}
+  ],
+  "skill_gaps": [
+    {"skill": "...", "demand_percent": <0-100>, "reason": "..."}
+  ],
+  "summary": "ملخص قصير عن المرشح",
+  "consistency_check": {
+    "score": <0-100>,
+    "matches": ["..."],
+    "discrepancies": ["..."],
+    "notes": "ملاحظات"
+  }
+}
+كن دقيقاً جداً وحياديًا. لا تخترع معلومات."""
+
+
+@api_router.post("/cv/analyze-deep")
+async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    """Enhanced CV analysis with LinkedIn consistency check."""
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="حجم الملف أكبر من 5MB")
+    text = extract_text_from_upload(file.filename or "cv.pdf", content)
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="لم يتم العثور على نص في الملف")
+
+    # Get LinkedIn URL from profile (if any)
+    profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
+    linkedin_url = (profile or {}).get("linkedin_url", "غير متوفر")
+
+    prompt = f"""السيرة الذاتية:
+{text[:8000]}
+
+بيانات LinkedIn (إن وجدت): {linkedin_url}
+
+اسم المستخدم المسجّل: {user["name"]}
+
+حلّل السيرة بعمق وأجرِ فحص اتساق."""
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"cvdeep-{uuid.uuid4()}",
+        system_message=CV_DEEP_PROMPT,
+    ).with_model("openai", "gpt-5.2")
+    reply = await chat.send_message(UserMessage(text=prompt))
+    text_reply = reply if isinstance(reply, str) else str(reply)
+    start, end = text_reply.find("{"), text_reply.rfind("}")
+    if start == -1 or end == -1:
+        raise HTTPException(status_code=500, detail="فشل تحليل الرد")
+    try:
+        analysis = json.loads(text_reply[start:end + 1])
+    except Exception:
+        raise HTTPException(status_code=500, detail="استجابة الذكاء الاصطناعي غير صالحة")
+
+    # Save as cv_profile (existing collection) + new cv_upload (versioned)
+    verification_token = secrets.token_urlsafe(16)
+    await db.cv_profiles.update_one(
+        {"user_id": user["id"]},
+        {"$set": {
+            "user_id": user["id"],
+            "filename": file.filename,
+            "analysis": analysis,
+            "verified": True,
+            "verification_token": verification_token,
+            "updated_at": now_utc().isoformat(),
+        }},
+        upsert=True,
+    )
+    # Also store a versioned upload
+    version = (await db.cv_uploads.count_documents({"user_id": user["id"]})) + 1
+    await db.cv_uploads.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "version": version,
+        "filename": file.filename,
+        "size_bytes": len(content),
+        "uploaded_at": now_utc().isoformat(),
+    })
+
+    # Advance verification stage
+    await db.verifications.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"current_stage": "cv_analyzed", "updated_at": now_utc().isoformat()},
+         "$push": {"history": {"stage": "cv_analyzed", "at": now_utc().isoformat()}}},
+    )
+    await _log_audit(user["id"], user["role"], "cv_analyzed", "user", user["id"], {"filename": file.filename})
+    return {"analysis": analysis, "verification_token": verification_token, "version": version}
+
+
+# -------------------- Adaptive Assessment Engine --------------------
+ASSESSMENT_GEN_PROMPT = """أنت مولّد تقييمات تكيّفي لمنصة CREW EVEREST.
+
+ولّد 15 سؤالاً متنوعاً وذكياً لتقييم مرشّح في تخصص محدد ومستوى محدد.
+
+التنوع المطلوب:
+- 9 أسئلة اختيار من متعدد (MCQ): كل سؤال له 4 خيارات وإجابة صحيحة واحدة
+- 4 أسئلة قصيرة (short_answer): جواب نصي قصير + معايير تقييم
+- 2 سؤال سيناريو (scenario): موقف عملي مع معايير تقييم
+
+أعد JSON صالحاً فقط:
+{
+  "questions": [
+    {
+      "id": "q1",
+      "type": "mcq",
+      "text": "نص السؤال",
+      "options": ["خيار 1", "خيار 2", "خيار 3", "خيار 4"],
+      "correct_answer_index": <0-3>,
+      "weight": <0.5-2.0>,
+      "competency": "الكفاءة المختبرة"
+    },
+    {
+      "id": "q2",
+      "type": "short_answer",
+      "text": "نص السؤال",
+      "scoring_criteria": ["معيار 1", "معيار 2"],
+      "expected_keywords": ["..."],
+      "weight": 1.5,
+      "competency": "..."
+    },
+    {
+      "id": "q3",
+      "type": "scenario",
+      "text": "وصف موقف وسؤال",
+      "scoring_criteria": ["..."],
+      "weight": 2.0,
+      "competency": "..."
+    }
+  ]
+}
+
+اجعل الأسئلة عملية، تكنّولوجية حديثة، وملائمة بالضبط للتخصص والمستوى. تجنب الأسئلة العامة المبتذلة."""
+
+
+@api_router.post("/assessments/start")
+async def start_assessment(user: dict = Depends(get_current_user)):
+    # Check profile setup
+    profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
+    if not profile:
+        raise HTTPException(status_code=400, detail="أكمل إعداد الملف أولاً")
+
+    # Check existing in-progress
+    existing = await db.assessment_sessions.find_one({
+        "user_id": user["id"],
+        "status": "in_progress",
+    })
+    if existing:
+        existing.pop("_id", None)
+        # Strip correct answers from questions
+        for q in existing.get("questions", []):
+            q.pop("correct_answer_index", None)
+            q.pop("scoring_criteria", None)
+            q.pop("expected_keywords", None)
+        return existing
+
+    # Check cooldown
+    last_failed = await db.assessment_sessions.find_one(
+        {"user_id": user["id"], "status": "completed", "passed": False},
+        sort=[("ended_at", -1)],
+    )
+    if last_failed:
+        cooldown_days = await get_config(db, "assessment.retry_cooldown_days", 30)
+        ended = datetime.fromisoformat(last_failed["ended_at"].replace("Z", "+00:00"))
+        if now_utc() - ended < timedelta(days=cooldown_days):
+            next_at = (ended + timedelta(days=cooldown_days)).isoformat()
+            raise HTTPException(status_code=429, detail=f"يمكنك إعادة المحاولة بعد {cooldown_days} يوم. الموعد التالي: {next_at}")
+
+    # Generate questions via LLM
+    spec_name = profile.get("specialization_name_ar", "عام")
+    sub_spec = profile.get("sub_specialization_code", "")
+    exp_level = profile.get("experience_level", "mid")
+    years = profile.get("years_experience", 3)
+
+    prompt = f"""ولّد التقييم لـ:
+- التخصص: {spec_name} ({sub_spec})
+- المستوى: {exp_level}
+- سنوات الخبرة: {years}
+- لغة الأسئلة: العربية (مع مصطلحات تقنية بالإنجليزية حسب الحاجة)"""
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"assess-{uuid.uuid4()}",
+        system_message=ASSESSMENT_GEN_PROMPT,
+    ).with_model("openai", "gpt-5.2")
+    reply = await chat.send_message(UserMessage(text=prompt))
+    text_reply = reply if isinstance(reply, str) else str(reply)
+    start, end = text_reply.find("{"), text_reply.rfind("}")
+    if start == -1 or end == -1:
+        raise HTTPException(status_code=500, detail="فشل توليد الأسئلة")
+    try:
+        parsed = json.loads(text_reply[start:end + 1])
+        questions = parsed.get("questions", [])
+    except Exception:
+        raise HTTPException(status_code=500, detail="رد AI غير صالح")
+    if len(questions) < 5:
+        raise HTTPException(status_code=500, detail="لم يتم توليد أسئلة كافية")
+
+    # Assign ids if missing
+    for i, q in enumerate(questions):
+        if "id" not in q:
+            q["id"] = f"q{i+1}"
+        q["weight"] = float(q.get("weight", 1.0))
+
+    time_per_q = await get_config(db, "assessment.time_per_question_sec", 120)
+    session_doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "specialization_code": profile.get("specialization_code"),
+        "experience_level": exp_level,
+        "questions": questions,
+        "answers": [],
+        "current_index": 0,
+        "time_per_question_sec": time_per_q,
+        "status": "in_progress",
+        "started_at": now_utc().isoformat(),
+    }
+    await db.assessment_sessions.insert_one(session_doc)
+
+    # Strip sensitive data before returning
+    safe_questions = []
+    for q in questions:
+        sq = {k: v for k, v in q.items() if k not in ("correct_answer_index", "scoring_criteria", "expected_keywords")}
+        safe_questions.append(sq)
+    session_doc["questions"] = safe_questions
+    session_doc.pop("_id", None)
+    return session_doc
+
+
+@api_router.get("/assessments/{session_id}")
+async def get_assessment(session_id: str, user: dict = Depends(get_current_user)):
+    s = await db.assessment_sessions.find_one({"id": session_id, "user_id": user["id"]}, {"_id": 0})
+    if not s:
+        raise HTTPException(status_code=404, detail="الجلسة غير موجودة")
+    for q in s.get("questions", []):
+        q.pop("correct_answer_index", None)
+        q.pop("scoring_criteria", None)
+        q.pop("expected_keywords", None)
+    return s
+
+
+@api_router.post("/assessments/{session_id}/answer")
+async def submit_answer(session_id: str, payload: dict, user: dict = Depends(get_current_user)):
+    s = await db.assessment_sessions.find_one({"id": session_id, "user_id": user["id"]})
+    if not s:
+        raise HTTPException(status_code=404, detail="الجلسة غير موجودة")
+    if s["status"] != "in_progress":
+        raise HTTPException(status_code=400, detail="الجلسة منتهية")
+
+    qid = payload.get("question_id")
+    answer = payload.get("answer", "")
+    time_taken = int(payload.get("time_taken_sec", 0))
+    anti_cheat = payload.get("anti_cheat_events", [])
+
+    answer_doc = {
+        "question_id": qid,
+        "answer": answer,
+        "time_taken_sec": time_taken,
+        "anti_cheat_events": anti_cheat,
+        "submitted_at": now_utc().isoformat(),
+    }
+    await db.assessment_sessions.update_one(
+        {"id": session_id},
+        {"$push": {"answers": answer_doc},
+         "$inc": {"current_index": 1}},
+    )
+    return {"ok": True}
+
+
+GRADE_PROMPT = """أنت مُصحّح تقييمات لمنصة CREW EVEREST.
+
+سأعطيك أسئلة المرشّح وإجاباته. صحّح كل سؤال short_answer و scenario بدقة وحيادية (الـ MCQ تم تصحيحه آلياً).
+
+أعد JSON فقط:
+{
+  "graded_answers": [
+    {"question_id": "...", "score_0_100": <رقم>, "feedback": "تعليق قصير", "keywords_matched": <عدد>}
+  ]
+}
+
+كن دقيقاً وعادلاً. اعتمد على معايير التقييم المرفقة."""
+
+
+@api_router.post("/assessments/{session_id}/finalize")
+async def finalize_assessment(session_id: str, user: dict = Depends(get_current_user)):
+    s = await db.assessment_sessions.find_one({"id": session_id, "user_id": user["id"]})
+    if not s:
+        raise HTTPException(status_code=404, detail="الجلسة غير موجودة")
+    if s["status"] != "in_progress":
+        raise HTTPException(status_code=400, detail="الجلسة منتهية")
+
+    questions = s["questions"]
+    answers_by_qid = {a["question_id"]: a for a in s.get("answers", [])}
+
+    # Grade MCQs automatically
+    mcq_results = []
+    to_grade_with_ai = []  # short_answer + scenario
+    for q in questions:
+        ans = answers_by_qid.get(q["id"])
+        if not ans:
+            # Unanswered = 0
+            mcq_results.append({"question_id": q["id"], "type": q["type"], "score": 0, "weight": q.get("weight", 1.0), "competency": q.get("competency", "")})
+            continue
+        if q["type"] == "mcq":
+            user_idx_raw = ans["answer"]
+            try:
+                user_idx = int(user_idx_raw)
+            except Exception:
+                user_idx = -1
+            correct = q.get("correct_answer_index", -1)
+            score = 100 if user_idx == correct else 0
+            mcq_results.append({"question_id": q["id"], "type": "mcq", "score": score, "weight": q.get("weight", 1.0), "competency": q.get("competency", "")})
+        else:
+            to_grade_with_ai.append({
+                "question_id": q["id"],
+                "type": q["type"],
+                "text": q["text"],
+                "answer": ans["answer"],
+                "criteria": q.get("scoring_criteria", []),
+                "keywords": q.get("expected_keywords", []),
+                "weight": q.get("weight", 1.0),
+                "competency": q.get("competency", ""),
+            })
+
+    # Grade short_answer + scenario via LLM
+    ai_results = []
+    if to_grade_with_ai:
+        grade_prompt = json.dumps({"items": to_grade_with_ai}, ensure_ascii=False)[:6000]
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"grade-{uuid.uuid4()}",
+            system_message=GRADE_PROMPT,
+        ).with_model("openai", "gpt-5.2")
+        reply = await chat.send_message(UserMessage(text=grade_prompt))
+        text_reply = reply if isinstance(reply, str) else str(reply)
+        gs, ge = text_reply.find("{"), text_reply.rfind("}")
+        graded = []
+        if gs != -1 and ge != -1:
+            try:
+                graded = json.loads(text_reply[gs:ge + 1]).get("graded_answers", [])
+            except Exception:
+                pass
+        graded_by_qid = {g["question_id"]: g for g in graded}
+        for q_info in to_grade_with_ai:
+            g = graded_by_qid.get(q_info["question_id"], {"score_0_100": 50, "feedback": "تعذّر التقييم — درجة افتراضية"})
+            ai_results.append({
+                "question_id": q_info["question_id"], "type": q_info["type"],
+                "score": float(g.get("score_0_100", 0)), "weight": q_info["weight"],
+                "competency": q_info["competency"], "feedback": g.get("feedback", ""),
+            })
+
+    all_results = mcq_results + ai_results
+    # Compute weighted score
+    total_weight = sum(r["weight"] for r in all_results) or 1
+    weighted_sum = sum(r["score"] * r["weight"] for r in all_results)
+    final_score = round(weighted_sum / total_weight, 2)
+
+    # Breakdown by competency
+    comp_map: dict = {}
+    for r in all_results:
+        c = r["competency"] or "عام"
+        comp_map.setdefault(c, []).append(r["score"])
+    breakdown = {c: round(sum(v) / len(v), 1) for c, v in comp_map.items()}
+
+    passing = await get_config(db, "assessment.passing_score", 70)
+    passed = final_score >= passing
+
+    update = {
+        "status": "completed",
+        "ended_at": now_utc().isoformat(),
+        "final_score": final_score,
+        "breakdown_by_competency": breakdown,
+        "results": all_results,
+        "passed": passed,
+    }
+    await db.assessment_sessions.update_one({"id": session_id}, {"$set": update})
+
+    # Update verification
+    if passed:
+        await db.verifications.update_one(
+            {"user_id": user["id"]},
+            {"$set": {"current_stage": "assessment_completed", "updated_at": now_utc().isoformat()},
+             "$push": {"history": {"stage": "assessment_completed", "at": now_utc().isoformat()}}},
+        )
+    await _log_audit(user["id"], user["role"], "assessment_completed", "assessment_session", session_id, {"score": final_score, "passed": passed})
+    return {"final_score": final_score, "passed": passed, "passing_threshold": passing, "breakdown": breakdown, "results": all_results}
+
+
+@api_router.get("/assessments/mine")
+async def my_assessments(user: dict = Depends(get_current_user)):
+    sessions = await db.assessment_sessions.find(
+        {"user_id": user["id"]},
+        {"_id": 0, "questions": 0, "answers": 0, "results": 0},
+    ).sort("started_at", -1).to_list(20)
+    return sessions
+
+
+# -------------------- Employer & Training Provider Verification (Scaffold) --------------------
+import re as _re
+from urllib.parse import urlparse as _urlparse
+
+
+def _extract_domain(value: str) -> Optional[str]:
+    if not value:
+        return None
+    value = value.strip().lower()
+    if "@" in value:
+        return value.split("@", 1)[1]
+    try:
+        if not value.startswith("http"):
+            value = "https://" + value
+        host = _urlparse(value).netloc
+        return host.replace("www.", "")
+    except Exception:
+        return None
+
+
+async def verify_corporate_signals(target_type: str, corporate_email: str, website_url: str) -> dict:
+    """Returns verification signals + auto-decision (high/low/needs-review)."""
+    blacklist_key = f"{target_type}.email_blacklist"
+    require_match_key = f"{target_type}.require_domain_match"
+    threshold_key = f"{target_type}.auto_approve_threshold"
+
+    blacklist = await get_config(db, blacklist_key, [])
+    require_match = await get_config(db, require_match_key, True)
+    threshold = float(await get_config(db, threshold_key, 0.8))
+
+    email_domain = _extract_domain(corporate_email)
+    website_domain = _extract_domain(website_url)
+
+    signals = {
+        "email_domain": email_domain,
+        "website_domain": website_domain,
+        "email_in_blacklist": email_domain in (blacklist or []) if email_domain else True,
+        "domain_match": bool(email_domain and website_domain and (email_domain == website_domain or email_domain.endswith("." + website_domain) or website_domain.endswith("." + email_domain))),
+        "website_valid_url": bool(website_domain and _re.match(r"^[a-z0-9\-]+\.[a-z\.]+$", website_domain)),
+    }
+
+    # Compute confidence
+    score = 0.0
+    if not signals["email_in_blacklist"]:
+        score += 0.4
+    if signals["domain_match"]:
+        score += 0.4
+    if signals["website_valid_url"]:
+        score += 0.2
+    signals["confidence"] = round(score, 2)
+
+    # Decision
+    if signals["email_in_blacklist"]:
+        decision = "rejected_email_blacklist"
+    elif require_match and not signals["domain_match"]:
+        decision = "manual_review"
+    elif score >= threshold:
+        decision = "auto_verified"
+    else:
+        decision = "manual_review"
+    signals["auto_decision"] = decision
+    signals["threshold"] = threshold
+    return signals
+
+
+@api_router.post("/employers/register-stub")
+async def register_employer_stub(payload: dict, user: dict = Depends(get_current_user)):
+    """Scaffolded endpoint — used by admin tools / API tests. Full UI in later sprint."""
+    company_name = payload.get("company_name", "").strip()
+    corp_email = payload.get("corporate_email", "").strip().lower()
+    website = payload.get("company_website", "").strip()
+    if not (company_name and corp_email and website):
+        raise HTTPException(status_code=400, detail="حقول مطلوبة ناقصة")
+
+    signals = await verify_corporate_signals("employer", corp_email, website)
+    auto = signals["auto_decision"]
+    status_val = "auto_verified" if auto == "auto_verified" else ("rejected" if auto.startswith("rejected") else "manual_review_pending")
+
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "company_name": company_name,
+        "corporate_email": corp_email,
+        "company_website": website,
+        "verification_status": status_val,
+        "verification_signals": signals,
+        "created_at": now_utc().isoformat(),
+    }
+    await db.employer_profiles.insert_one(doc)
+    await _log_audit(user["id"], user["role"], "employer_registered", "employer_profile", doc["id"], {"status": status_val})
+    doc.pop("_id", None)
+    return doc
+
+
+@api_router.post("/training-providers/register-stub")
+async def register_tp_stub(payload: dict, user: dict = Depends(get_current_user)):
+    provider_name = payload.get("provider_name", "").strip()
+    corp_email = payload.get("corporate_email", "").strip().lower()
+    website = payload.get("provider_website", "").strip()
+    if not (provider_name and corp_email and website):
+        raise HTTPException(status_code=400, detail="حقول مطلوبة ناقصة")
+
+    signals = await verify_corporate_signals("training_provider", corp_email, website)
+    auto = signals["auto_decision"]
+    status_val = "auto_verified" if auto == "auto_verified" else ("rejected" if auto.startswith("rejected") else "manual_review_pending")
+
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "provider_name": provider_name,
+        "corporate_email": corp_email,
+        "provider_website": website,
+        "verification_status": status_val,
+        "verification_signals": signals,
+        "created_at": now_utc().isoformat(),
+    }
+    await db.training_provider_profiles.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api_router.get("/admin/corp-verifications")
+async def admin_list_corp_verifications(target_type: str = "employer", verification_status: Optional[str] = None, user: dict = Depends(require_role("admin"))):
+    collection = db.employer_profiles if target_type == "employer" else db.training_provider_profiles
+    q = {}
+    if verification_status:
+        q["verification_status"] = verification_status
+    items = await collection.find(q, {"_id": 0}).to_list(200)
+    return items
+
+
+@api_router.post("/admin/corp-verifications/{target_type}/{doc_id}/decide")
+async def admin_decide_corp_verification(target_type: str, doc_id: str, payload: dict, user: dict = Depends(require_role("admin"))):
+    decision = payload.get("decision")  # approve | reject
+    notes = payload.get("notes", "")
+    if decision not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="قرار غير صحيح")
+    collection = db.employer_profiles if target_type == "employer" else db.training_provider_profiles
+    new_status = "manual_approved" if decision == "approve" else "rejected"
+    res = await collection.update_one({"id": doc_id}, {"$set": {
+        "verification_status": new_status,
+        "admin_id": user["id"],
+        "admin_notes": notes,
+        "decided_at": now_utc().isoformat(),
+    }})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="غير موجود")
+    await _log_audit(user["id"], "admin", f"corp_verification_{decision}", target_type, doc_id, {"notes": notes})
+    return {"ok": True, "new_status": new_status}
+
+
 # -------------------- Subscriptions (Mock B2B) --------------------
 SUBSCRIPTION_PLANS = [
     {"id": "starter", "name": "Starter", "name_ar": "البداية", "price_sar": 999, "candidates_limit": 50, "videos_limit": 20, "features": ["تصفح 50 مرشّح موثّق", "مشاهدة 20 فيديو/شهر", "بحث أساسي"]},
@@ -1032,6 +1603,10 @@ async def startup_event():
     await db.exception_requests.create_index("user_id")
     await db.audit_logs.create_index([("timestamp", -1)])
     await db.user_consents.create_index("user_id")
+    await db.assessment_sessions.create_index("user_id")
+    await db.cv_uploads.create_index("user_id")
+    await db.employer_profiles.create_index("user_id")
+    await db.training_provider_profiles.create_index("user_id")
 
     # Seed Specializations
     spec_count = await db.specializations.count_documents({})

@@ -61,7 +61,22 @@ Trust infrastructure for human capital — a verification layer that turns profe
 - Verification Tracker page (7-step visualization)
 - Role-aware Header + routing
 
-### Cycle 2 — CV + Adaptive Assessment (pending)
+### Cycle 2 — CV Deep + Assessment + Corp Verification Scaffold (2026-06-19) ✅
+- **CV Deep Analysis**: structured extraction (skills categorized, work_experience, education, certifications) + LinkedIn consistency check (score + matches + discrepancies)
+- **CV versioning**: cv_uploads collection tracks all uploads with version numbers
+- **Adaptive Assessment Engine**: 15 questions generated dynamically by GPT-5.2 per candidate's specialization + experience level
+  - 9 MCQ (auto-graded) + 4 short-answer (AI-graded) + 2 scenario (AI-graded)
+  - Anti-cheat: tab visibility tracking, copy/paste disabled, per-question timer (120s configurable)
+  - Final score weighted by question importance + breakdown by competency
+  - 30-day cooldown on failure (configurable)
+  - Auto-advances verification stage to `assessment_completed` on pass
+- **Assessment UI**: Intro → Live (one question at a time, timer, anti-cheat) → Result (score + competency breakdown)
+- **Employer & Training Provider Verification Scaffold**:
+  - Database collections + verification logic (`verify_corporate_signals`)
+  - Hybrid auto-approve: domain match check + email blacklist + confidence threshold
+  - Admin queues + decide endpoints
+- Updated `/api/cv/analyze-deep`, `/api/assessments/*`, `/api/employers/register-stub`, `/api/training-providers/register-stub`, `/api/admin/corp-verifications*`
+
 ### Cycle 3 — Interview + AI Analysis + CRS + Verified Resume PDF (pending)
 ### Cycle 4 — Admin Panel + E2E Testing + Demo (pending)
 

@@ -37,7 +37,7 @@ export default function Seeker() {
     try {
       const form = new FormData();
       form.append("file", file);
-      const { data } = await api.post("/cv/analyze", form, { headers: { "Content-Type": "multipart/form-data" } });
+      const { data } = await api.post("/cv/analyze-deep", form, { headers: { "Content-Type": "multipart/form-data" } });
       setProfile({ analysis: data.analysis, verification_token: data.verification_token, filename: file.name });
       const qrRes = await api.get("/cv/qr");
       setQr(qrRes.data);
@@ -148,6 +148,32 @@ export default function Seeker() {
               <div className="text-xs font-bold text-slate-700 mb-1">ملخص الذكاء الاصطناعي</div>
               <p className="text-sm text-slate-600 leading-relaxed" data-testid="ai-summary">{a.summary}</p>
             </div>
+          )}
+
+          {a?.consistency_check && (
+            <div className="mt-4 p-4 bg-gradient-to-l from-cyan-50 to-blue-50 rounded-xl border border-cyan-100" data-testid="consistency-check">
+              <div className="flex items-center justify-between mb-2">
+                <div className="text-xs font-bold text-slate-700">فحص الاتساق CV ↔ LinkedIn</div>
+                <span className={`text-xs font-black ${a.consistency_check.score >= 80 ? "text-emerald-600" : a.consistency_check.score >= 50 ? "text-amber-600" : "text-red-600"}`}>
+                  {a.consistency_check.score}%
+                </span>
+              </div>
+              <p className="text-xs text-slate-600">{a.consistency_check.notes}</p>
+              {a.consistency_check.discrepancies?.length > 0 && (
+                <div className="mt-2">
+                  <div className="text-[10px] font-bold text-amber-700 mb-1">⚠ تباينات</div>
+                  <ul className="text-xs text-slate-600 list-disc list-inside space-y-0.5">
+                    {a.consistency_check.discrepancies.slice(0, 3).map((d, i) => <li key={i}>{d}</li>)}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          {a && (
+            <Link to="/assessment" className="mt-5 w-full bg-gradient-to-r from-cyan-500 to-blue-600 text-white text-sm font-bold py-3 rounded-xl flex items-center justify-center gap-2 hover:shadow-lg active:scale-[0.98] transition-all" data-testid="goto-assessment-btn">
+              متابعة للتقييم الذكي ←
+            </Link>
           )}
         </div>
 
