@@ -40,7 +40,10 @@ export default function Header() {
   if (user) {
     if (INDIVIDUAL_ROLES.has(user.role)) tabs = individualTabs;
     else if (user.role === "employer" || user.role === "recruiter") tabs = recruiterTabs;
-    else if (user.role === "admin") tabs = [...individualTabs, ...recruiterTabs];
+    else if (user.role === "admin") tabs = [
+      { to: "/admin", id: "admin", label: "🛡️ لوحة الإدارة", match: (p) => p.startsWith("/admin") },
+      ...individualTabs,
+    ];
   }
 
   const roleLabel = ROLE_LABELS[user?.role] || user?.role;

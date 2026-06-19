@@ -1706,6 +1706,30 @@ body{{background:#f8fafc;padding:40px 20px}}
     return HTMLResponse(content=html)
 
 
+@api_router.get("/admin/audit-logs")
+async def admin_audit_logs(limit: int = 100, user: dict = Depends(require_role("admin"))):
+    logs = await db.audit_logs.find({}, {"_id": 0}).sort("timestamp", -1).to_list(limit)
+    return logs
+
+
+@api_router.get("/admin/stats")
+async def admin_stats(user: dict = Depends(require_role("admin"))):
+    return {
+        "users_total": await db.users.count_documents({}),
+        "candidates": await db.users.count_documents({"role": "candidate"}),
+        "experts": await db.users.count_documents({"role": "recruitment_expert"}),
+        "verifications_in_progress": await db.verifications.count_documents({"current_stage": {"$nin": ["verified", "failed"]}}),
+        "verifications_passed": await db.verifications.count_documents({"current_stage": "verified"}),
+        "pending_exceptions": await db.exception_requests.count_documents({"status": "pending"}),
+        "pending_corp_verifications": (
+            await db.employer_profiles.count_documents({"verification_status": "manual_review_pending"})
+            + await db.training_provider_profiles.count_documents({"verification_status": "manual_review_pending"})
+        ),
+        "assessments_completed": await db.assessment_sessions.count_documents({"status": "completed"}),
+        "verified_resumes_issued": await db.verified_resumes.count_documents({"revoked": False}),
+    }
+
+
 # -------------------- Subscriptions (Mock B2B) --------------------
 SUBSCRIPTION_PLANS = [
     {"id": "starter", "name": "Starter", "name_ar": "البداية", "price_sar": 999, "candidates_limit": 50, "videos_limit": 20, "features": ["تصفح 50 مرشّح موثّق", "مشاهدة 20 فيديو/شهر", "بحث أساسي"]},
