@@ -324,8 +324,15 @@ async def setup_profile(payload: ProfileSetupRequest, user: dict = Depends(get_c
         if not sub_valid:
             raise HTTPException(status_code=400, detail="تخصص فرعي غير صحيح")
 
-    if payload.experience_level not in ("entry", "mid", "senior", "executive"):
+    # Normalize experience_level: accept BOTH ProfileSetup taxonomy
+    # (entry/mid/senior/executive) AND CV analyzer taxonomy
+    # (junior/mid/senior/expert) for forward compatibility.
+    level_norm = {"junior": "entry", "expert": "executive"}.get(
+        payload.experience_level, payload.experience_level
+    )
+    if level_norm not in ("entry", "mid", "senior", "executive"):
         raise HTTPException(status_code=400, detail="مستوى خبرة غير صحيح")
+    payload.experience_level = level_norm
 
     # Evaluate LinkedIn policy
     li_policy = await evaluate_linkedin_requirement(db, role, payload.years_experience)
