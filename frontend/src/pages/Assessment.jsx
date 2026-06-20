@@ -15,27 +15,113 @@ export default function Assessment() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [cheatEvents, setCheatEvents] = useState([]);
+  const [language, setLanguage] = useState("ar");
+  const [cameraConsent, setCameraConsent] = useState(false);
+  const [cameraStream, setCameraStream] = useState(null);
+  const [cameraError, setCameraError] = useState("");
   const timerRef = useRef(null);
   const startTsRef = useRef(0);
+  const videoRef = useRef(null);
+  const containerRef = useRef(null);
 
-  // Anti-cheat: tab visibility tracking
+  const recordEvent = (type, extra = {}) => {
+    setCheatEvents((prev) => [...prev, { type, at: new Date().toISOString(), ...extra }]);
+  };
+
+  // ==== Anti-Cheat: comprehensive set of listeners (only active in live phase) ====
   useEffect(() => {
     if (phase !== "live") return;
-    const onVis = () => {
-      if (document.hidden) setCheatEvents((prev) => [...prev, { type: "tab_blur", at: new Date().toISOString() }]);
-    };
+
+    // 1) Tab visibility / window blur
+    const onVis = () => { if (document.hidden) recordEvent("tab_hidden"); };
+    const onBlur = () => recordEvent("window_blur");
     document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
+    window.addEventListener("blur", onBlur);
+
+    // 2) Copy / paste / cut prevention
+    const blockClipboard = (e) => { e.preventDefault(); recordEvent(`clipboard_${e.type}`); };
+    document.addEventListener("copy", blockClipboard);
+    document.addEventListener("paste", blockClipboard);
+    document.addEventListener("cut", blockClipboard);
+
+    // 3) Right-click context menu
+    const blockCtx = (e) => { e.preventDefault(); recordEvent("right_click"); };
+    document.addEventListener("contextmenu", blockCtx);
+
+    // 4) DevTools shortcut detection (best-effort)
+    const blockShortcut = (e) => {
+      const k = e.key?.toLowerCase();
+      if (e.key === "F12" || ((e.ctrlKey || e.metaKey) && e.shiftKey && ["i","j","c"].includes(k)) || ((e.ctrlKey || e.metaKey) && k === "u")) {
+        e.preventDefault();
+        recordEvent("devtools_shortcut", { key: e.key });
+      }
+    };
+    document.addEventListener("keydown", blockShortcut);
+
+    // 5) Multi-monitor / resolution change detection
+    const screenInfo = `${window.screen.width}x${window.screen.height}@${window.screen.colorDepth}`;
+    const initialMonitors = window.screen.isExtended ? "extended" : "single";
+    recordEvent("screen_baseline", { screen: screenInfo, monitors: initialMonitors });
+    const onResize = () => recordEvent("window_resize", { w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+
+    // 6) Fullscreen exit detection
+    const onFsChange = () => {
+      if (!document.fullscreenElement) recordEvent("fullscreen_exit");
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("copy", blockClipboard);
+      document.removeEventListener("paste", blockClipboard);
+      document.removeEventListener("cut", blockClipboard);
+      document.removeEventListener("contextmenu", blockCtx);
+      document.removeEventListener("keydown", blockShortcut);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("fullscreenchange", onFsChange);
+    };
   }, [phase]);
+
+  // ==== Camera preview lifecycle ====
+  useEffect(() => {
+    if (phase !== "live" || !cameraConsent) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 }, audio: false });
+        if (cancelled) { stream.getTracks().forEach((t) => t.stop()); return; }
+        setCameraStream(stream);
+        if (videoRef.current) videoRef.current.srcObject = stream;
+      } catch (e) {
+        recordEvent("camera_denied", { msg: e.message });
+        setCameraError("لم نتمكن من الوصول للكاميرا — يمكنك المتابعة لكن المخالفة ستُسجّل");
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (cameraStream) cameraStream.getTracks().forEach((t) => t.stop());
+    };
+  }, [phase, cameraConsent]);
+
+  const enterFullscreen = async () => {
+    try {
+      const el = containerRef.current || document.documentElement;
+      if (el.requestFullscreen) await el.requestFullscreen();
+    } catch (_) { /* user can decline — event already recorded if they exit */ }
+  };
 
   const startSession = async () => {
     setLoading(true); setError("");
     try {
-      const { data } = await api.post("/assessments/start");
+      const { data } = await api.post("/assessments/start", { language });
       setSession(data);
       setPhase("live");
       setCurrentIdx(data.current_index || 0);
       startQuestionTimer(data.time_per_question_sec || 120);
+      // Request fullscreen after entering live phase
+      setTimeout(enterFullscreen, 100);
     } catch (err) {
       const d = err.response?.data?.detail;
       setError(typeof d === "string" ? d : "تعذّر بدء التقييم");
@@ -71,7 +157,7 @@ export default function Assessment() {
         time_taken_sec: elapsed,
         anti_cheat_events: cheatEvents,
       });
-    } catch (_) {}
+    } catch (_) { /* answer submit failure is non-fatal */ }
 
     if (timerRef.current) clearInterval(timerRef.current);
     setAnswer(""); setMcqIdx(null); setCheatEvents([]);
@@ -131,11 +217,32 @@ export default function Assessment() {
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-6 text-sm text-amber-900">
           <div className="font-bold mb-2 flex items-center gap-2"><ShieldAlert className="w-4 h-4" /> سياسة النزاهة</div>
           <ul className="text-xs space-y-1 list-disc list-inside">
-            <li>لا يُسمح بالنسخ واللصق</li>
-            <li>سيتم تسجيل أي مغادرة للنافذة</li>
-            <li>إجابة كل سؤال نهائية — لا يمكن العودة لها</li>
+            <li>لا يُسمح بالنسخ واللصق ولا قائمة الفأرة الأيمن</li>
+            <li>سيتم رصد مغادرة التبويب أو فتح نوافذ أخرى</li>
+            <li>سيُطلب منك الدخول في وضع ملء الشاشة</li>
+            <li>تفعيل الكاميرا اختياري لكنه يعزّز نزاهة التقييم</li>
+            <li>كل المخالفات تُرسل تلقائياً للإدارة</li>
           </ul>
         </div>
+
+        {/* Language selector */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 mb-4">
+          <div className="text-xs font-bold text-slate-700 mb-2">لغة التقييم · Assessment Language</div>
+          <div className="grid grid-cols-2 gap-2">
+            <button onClick={() => setLanguage("ar")} className={`px-4 py-3 rounded-xl border-2 text-sm font-bold transition-all ${language === "ar" ? "border-slate-900 bg-slate-900 text-white" : "border-slate-200 bg-white text-slate-700"}`} data-testid="lang-ar">العربية</button>
+            <button onClick={() => setLanguage("en")} className={`px-4 py-3 rounded-xl border-2 text-sm font-bold transition-all ${language === "en" ? "border-slate-900 bg-slate-900 text-white" : "border-slate-200 bg-white text-slate-700"}`} data-testid="lang-en">English</button>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-2">كل الأسئلة والخيارات ستكون بنفس اللغة المختارة بدون اختلاط.</p>
+        </div>
+
+        {/* Camera consent */}
+        <label className="bg-white border border-slate-200 rounded-2xl p-4 mb-6 flex items-start gap-3 cursor-pointer" data-testid="camera-consent-row">
+          <input type="checkbox" checked={cameraConsent} onChange={(e) => setCameraConsent(e.target.checked)} className="mt-1" data-testid="camera-consent" />
+          <div>
+            <div className="text-sm font-bold text-slate-900">تفعيل الكاميرا أثناء التقييم</div>
+            <div className="text-[11px] text-slate-500 leading-relaxed">سيتم إظهار معاينة الكاميرا فقط ولن يُسجَّل أي فيديو. الموافقة اختيارية.</div>
+          </div>
+        </label>
 
         {error && <div className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg p-3 mb-4">{error}</div>}
 
@@ -152,7 +259,18 @@ export default function Assessment() {
   // LIVE
   if (phase === "live" && q) {
     return (
-      <main className="max-w-2xl mx-auto px-5 py-8 fade-in" onCopy={(e) => e.preventDefault()} onPaste={(e) => e.preventDefault()}>
+      <main ref={containerRef} className="max-w-2xl mx-auto px-5 py-8 fade-in" onCopy={(e) => e.preventDefault()} onPaste={(e) => e.preventDefault()} onContextMenu={(e) => e.preventDefault()}>
+        {cameraConsent && (
+          <div className="fixed top-4 left-4 z-50 bg-black/80 rounded-lg overflow-hidden border-2 border-cyan-400 shadow-2xl" data-testid="camera-preview">
+            <video ref={videoRef} autoPlay muted playsInline className="w-32 h-24 object-cover" />
+            <div className="text-[9px] text-cyan-300 text-center py-0.5 font-bold tracking-wider">CAMERA · LIVE</div>
+          </div>
+        )}
+        {cameraError && (
+          <div className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2 mb-3" data-testid="camera-error">
+            {cameraError}
+          </div>
+        )}
         <div className="flex items-center justify-between mb-3">
           <div className="text-xs font-bold text-slate-500">سؤال {currentIdx + 1} من {session.questions.length}</div>
           <div className={`flex items-center gap-1.5 text-sm font-black ${timeLeft <= 15 ? "text-red-600" : "text-slate-900"}`} data-testid="timer">

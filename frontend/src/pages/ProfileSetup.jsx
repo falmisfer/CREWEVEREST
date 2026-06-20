@@ -67,7 +67,6 @@ export default function ProfileSetup() {
     if (cvAnalysis && specs.length > 0) {
       applyExtractedToForm(cvAnalysis);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cvAnalysis, specs]);
 
   // Re-evaluate LinkedIn policy whenever years change

@@ -3,14 +3,11 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { LogOut, ShieldCheck } from "lucide-react";
 
-const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
 const ROLE_LABELS = {
-  candidate: "مرشّح",
-  career_guidance_seeker: "باحث عن إرشاد",
+  candidate: "مرشّح / إرشاد مهني",
   recruitment_expert: "خبير توظيف",
   career_mentor: "مرشد مهني",
   employer: "موظّف توظيف",
-  recruiter: "موظّف توظيف",
   training_provider: "مزوّد تدريب",
   admin: "مشرف",
 };
@@ -23,27 +20,39 @@ export default function Header() {
   const path = loc.pathname;
   const tabBase = "px-4 py-3 text-sm font-bold border-b-2 transition-all duration-200 flex items-center gap-2 whitespace-nowrap";
 
-  const individualTabs = [
+  // Strict per-role tab maps (Wave-1 RBAC unification)
+  const candidateTabs = [
     { to: "/verification", id: "verification", label: "🛤️ رحلة التحقق", match: (p) => p === "/" || p.startsWith("/verification") || p.startsWith("/setup") },
     { to: "/cv", id: "cv", label: "📄 السيرة الذاتية", match: (p) => p.startsWith("/cv") },
     { to: "/interviews", id: "interviews", label: "🎥 مقابلاتي", match: (p) => p.startsWith("/interviews") },
     { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") || p.startsWith("/booking") },
   ];
 
-  const recruiterTabs = [
+  const expertTabs = [
+    { to: "/verification", id: "expert-tracker", label: "🛤️ حسابي", match: (p) => p === "/" || p.startsWith("/verification") || p.startsWith("/setup") },
+  ];
+
+  const mentorTabs = [
+    { to: "/verification", id: "mentor-tracker", label: "🛤️ حسابي", match: (p) => p === "/" || p.startsWith("/verification") || p.startsWith("/setup") },
+  ];
+
+  const employerTabs = [
     { to: "/recruiter", id: "recruiter", label: "👥 المرشحون الموثّقون", match: (p) => p === "/" || p.startsWith("/recruiter") },
     { to: "/subscription", id: "subscription", label: "💼 خطط الشركات", match: (p) => p.startsWith("/subscription") },
-    { to: "/advisory", id: "advisory", label: "🧭 الإرشاد المهني", match: (p) => p.startsWith("/advisory") },
+  ];
+
+  const adminTabs = [
+    { to: "/admin", id: "admin", label: "🛡️ لوحة الإدارة", match: (p) => p === "/" || p.startsWith("/admin") },
   ];
 
   let tabs = [];
   if (user) {
-    if (INDIVIDUAL_ROLES.has(user.role)) tabs = individualTabs;
-    else if (user.role === "employer" || user.role === "recruiter") tabs = recruiterTabs;
-    else if (user.role === "admin") tabs = [
-      { to: "/admin", id: "admin", label: "🛡️ لوحة الإدارة", match: (p) => p.startsWith("/admin") },
-      ...individualTabs,
-    ];
+    if (user.role === "candidate") tabs = candidateTabs;
+    else if (user.role === "recruitment_expert") tabs = expertTabs;
+    else if (user.role === "career_mentor") tabs = mentorTabs;
+    else if (user.role === "employer") tabs = employerTabs;
+    else if (user.role === "admin") tabs = adminTabs;
+    // training_provider has no tabs yet (Wave-2 will add its portal)
   }
 
   const roleLabel = ROLE_LABELS[user?.role] || user?.role;

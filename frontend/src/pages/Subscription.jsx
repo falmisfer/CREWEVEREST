@@ -19,7 +19,7 @@ export default function Subscription() {
     try {
       const { data } = await api.post("/subscriptions/subscribe", { plan_id });
       setCurrent(data);
-      setTimeout(() => nav("/recruiter"), 600);
+      // Note: no auto-redirect — employer chooses when to leave the page
     } catch (err) {
       const d = err.response?.data?.detail;
       alert(typeof d === "string" ? d : "تعذر الاشتراك");

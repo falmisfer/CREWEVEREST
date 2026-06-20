@@ -1,18 +1,17 @@
 import React, { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth, formatErr } from "@/lib/auth";
-import { Briefcase, GraduationCap, Users, UserCheck, Building2, BookOpen, ShieldCheck } from "lucide-react";
+import { Briefcase, Users, UserCheck, Building2, BookOpen, ShieldCheck } from "lucide-react";
 
 const ROLES = [
-  { v: "candidate", l: "مرشّح / باحث عن عمل", desc: "أبني هويتي المهنية الموثّقة", icon: Briefcase, color: "from-cyan-500 to-blue-600" },
-  { v: "career_guidance_seeker", l: "أبحث عن إرشاد مهني", desc: "أتعلم وأتطوّر من خبراء", icon: GraduationCap, color: "from-purple-500 to-pink-500" },
+  { v: "candidate", l: "مرشّح / باحث عن إرشاد مهني", desc: "أبني هويتي المهنية الموثّقة وأتطوّر من خبراء", icon: Briefcase, color: "from-cyan-500 to-blue-600" },
   { v: "recruitment_expert", l: "خبير توظيف", desc: "أقيّم المرشحين وأرشّحهم للشركات", icon: UserCheck, color: "from-teal-500 to-emerald-500" },
   { v: "career_mentor", l: "مرشد مهني", desc: "أقدّم جلسات إرشاد للمحترفين", icon: Users, color: "from-amber-500 to-orange-500" },
   { v: "employer", l: "شركة / موظّف توظيف", desc: "أبحث عن مرشحين موثّقين", icon: Building2, color: "from-indigo-500 to-blue-500" },
   { v: "training_provider", l: "مزوّد تدريب", desc: "أقدّم برامج تطوير مهارات", icon: BookOpen, color: "from-rose-500 to-red-500" },
 ];
 
-const INDIVIDUAL_ROLES = new Set(["candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"]);
+const INDIVIDUAL_ROLES = new Set(["candidate", "recruitment_expert", "career_mentor"]);
 
 export default function Register() {
   const { register } = useAuth();

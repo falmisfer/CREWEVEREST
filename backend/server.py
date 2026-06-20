@@ -116,6 +116,70 @@ def require_role(*roles: str):
     return _checker
 
 
+# -------------------- Verification State Machine --------------------
+# Stage order — index = forward rank. Higher index cannot transition
+# backwards (except via admin override).
+VERIFICATION_STAGES = [
+    "registered",
+    "profile_setup_complete",
+    "cv_analyzed",
+    "assessment_completed",
+    "interview_scheduled",
+    "interview_completed",
+    "under_review",
+    "verified",
+    "needs_development",
+    "failed",
+]
+
+# Terminal states (no further transitions except admin override)
+TERMINAL_STAGES = {"verified", "needs_development", "failed"}
+
+
+def stage_rank(stage: str) -> int:
+    try:
+        return VERIFICATION_STAGES.index(stage)
+    except ValueError:
+        return -1
+
+
+async def advance_stage(user_id: str, target: str, by_admin: bool = False) -> bool:
+    """Idempotent forward-only stage advancer.
+    Returns True if the stage was advanced/persisted, False if no-op.
+    Admin override (`by_admin=True`) bypasses the forward-only rule.
+    """
+    v = await db.verifications.find_one({"user_id": user_id})
+    current = (v or {}).get("current_stage", "registered")
+    if not by_admin:
+        if current in TERMINAL_STAGES and target != current:
+            # Once a candidate is in a terminal state, only admin can move them
+            return False
+        if stage_rank(target) <= stage_rank(current):
+            # Forward-only (allow re-emitting same stage as no-op)
+            return False
+    now = now_utc().isoformat()
+    await db.verifications.update_one(
+        {"user_id": user_id},
+        {
+            "$set": {"current_stage": target, "updated_at": now},
+            "$push": {"history": {"stage": target, "at": now, "by_admin": by_admin}},
+        },
+        upsert=True,
+    )
+    return True
+
+
+async def require_stage_at_least(user_id: str, min_stage: str, error_msg: str | None = None):
+    """Raise 409 if the candidate hasn't reached `min_stage` yet."""
+    v = await db.verifications.find_one({"user_id": user_id})
+    current = (v or {}).get("current_stage", "registered")
+    if stage_rank(current) < stage_rank(min_stage):
+        raise HTTPException(
+            status_code=409,
+            detail=error_msg or f"يجب إكمال المرحلة '{min_stage}' أولاً (المرحلة الحالية: {current})",
+        )
+
+
 # -------------------- Models --------------------
 class RegisterRequest(BaseModel):
     email: EmailStr
@@ -171,6 +235,10 @@ async def register(payload: RegisterRequest, request: Request, response: Respons
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="هذا البريد مسجّل مسبقاً")
     role = payload.role if payload.role in ROLES_PUBLIC else "candidate"
+    # Wave-1 unification: career_guidance_seeker is now part of candidate.
+    # A single account covers both Verification Journey and Career Advisory.
+    if role == "career_guidance_seeker":
+        role = "candidate"
 
     # Require consents for individual roles that go through verification
     if role in ("candidate", "career_guidance_seeker", "recruitment_expert", "career_mentor"):
@@ -375,24 +443,19 @@ async def setup_profile(payload: ProfileSetupRequest, user: dict = Depends(get_c
         {"$set": {"profile_setup_complete": True, "linkedin_status": new_li_status}},
     )
 
-    # Initialize/update verification record
+    # Initialize verification record + advance to profile_setup_complete
     existing_v = await db.verifications.find_one({"user_id": user["id"]})
     if not existing_v:
         await db.verifications.insert_one({
             "id": str(uuid.uuid4()),
             "user_id": user["id"],
             "role": role,
-            "current_stage": "profile_setup_complete",
+            "current_stage": "registered",
             "started_at": now_utc().isoformat(),
             "updated_at": now_utc().isoformat(),
-            "history": [{"stage": "profile_setup_complete", "at": now_utc().isoformat()}],
+            "history": [{"stage": "registered", "at": now_utc().isoformat()}],
         })
-    else:
-        await db.verifications.update_one(
-            {"user_id": user["id"]},
-            {"$set": {"current_stage": "profile_setup_complete", "updated_at": now_utc().isoformat()},
-             "$push": {"history": {"stage": "profile_setup_complete", "at": now_utc().isoformat()}}},
-        )
+    await advance_stage(user["id"], "profile_setup_complete")
 
     await _log_audit(user["id"], role, "profile_setup", "user", user["id"], {
         "specialization": payload.specialization_code,
@@ -642,51 +705,64 @@ async def get_cv_profile(user: dict = Depends(get_current_user)):
 
 @api_router.get("/cv/qr")
 async def get_qr_code(user: dict = Depends(get_current_user), request: Request = None):
-    profile = await db.cv_profiles.find_one({"user_id": user["id"]}, {"_id": 0})
-    if not profile:
-        raise HTTPException(status_code=404, detail="لا توجد سيرة محللة")
+    """QR is issued ONLY after the candidate is fully verified.
+    Returns 404 until a non-revoked verified_resume exists.
+    """
+    resume = await db.verified_resumes.find_one(
+        {"user_id": user["id"], "revoked": False}, sort=[("issued_at", -1)]
+    )
+    if not resume:
+        raise HTTPException(
+            status_code=404,
+            detail="لم تكتمل رحلة التحقق بعد — لا يوجد رمز QR قابل للإصدار",
+        )
     base = str(request.base_url).rstrip("/")
-    verify_url = f"{base}/verify/{profile['verification_token']}"
+    verify_url = f"{base}/verify/{resume['verification_token']}"
     img = qrcode.make(verify_url)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    return {"qr_data_url": f"data:image/png;base64,{b64}", "verify_url": verify_url}
+    return {
+        "qr_data_url": f"data:image/png;base64,{b64}",
+        "verify_url": verify_url,
+        "verification_id_code": resume.get("verification_id_code"),
+    }
 
 
 @api_router.get("/verify/{token}")
 async def verify_profile(token: str):
-    # First try the Verified Resume (Cycle 3 model) — official source of truth
+    """Public verification endpoint — accepts ONLY tokens issued from
+    `verified_resumes`. CV-only tokens are NOT recognised as verified.
+    """
     resume = await db.verified_resumes.find_one({"verification_token": token}, {"_id": 0})
-    if resume:
-        if resume.get("revoked"):
-            return {"valid": False, "reason": "revoked", "verification_id_code": resume.get("verification_id_code")}
-        user = await db.users.find_one({"id": resume["user_id"]}, {"_id": 0, "password_hash": 0})
-        candidate_profile = await db.candidate_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
-        cv = await db.cv_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
-        crs = await db.career_readiness_scores.find_one({"user_id": resume["user_id"]}, {"_id": 0}, sort=[("computed_at", -1)])
-        skills = (cv or {}).get("analysis", {}).get("skills", [])[:12]
-        return {
-            "valid": True,
-            "verification_id_code": resume.get("verification_id_code"),
-            "crs_score": resume.get("crs_score"),
-            "issued_at": resume.get("issued_at"),
-            "expires_at": resume.get("expires_at"),
-            "user": {"name": user["name"], "role": user["role"]} if user else None,
-            "specialization": (candidate_profile or {}).get("specialization_name_ar"),
-            "experience_level": (candidate_profile or {}).get("experience_level"),
-            "years_experience": (candidate_profile or {}).get("years_experience"),
-            "skills": skills,
-            "crs_breakdown": (crs or {}).get("breakdown"),
-        }
-    # Fallback to legacy cv_profiles token (older flow)
-    profile = await db.cv_profiles.find_one({"verification_token": token})
-    if not profile:
+    if not resume:
         raise HTTPException(status_code=404, detail="رمز التحقق غير صالح")
-    user = await db.users.find_one({"id": profile["user_id"]}, {"_id": 0, "password_hash": 0})
-    profile.pop("_id", None)
-    profile.pop("user_id", None)
-    return {"valid": True, "legacy": True, "profile": profile, "user": {"name": user["name"], "email": user["email"], "role": user["role"]} if user else None}
+    if resume.get("revoked"):
+        return {
+            "valid": False,
+            "reason": "revoked",
+            "verification_id_code": resume.get("verification_id_code"),
+        }
+    user = await db.users.find_one({"id": resume["user_id"]}, {"_id": 0, "password_hash": 0})
+    candidate_profile = await db.candidate_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
+    cv = await db.cv_profiles.find_one({"user_id": resume["user_id"]}, {"_id": 0})
+    crs = await db.career_readiness_scores.find_one(
+        {"user_id": resume["user_id"]}, {"_id": 0}, sort=[("computed_at", -1)]
+    )
+    skills = (cv or {}).get("analysis", {}).get("skills", [])[:12]
+    return {
+        "valid": True,
+        "verification_id_code": resume.get("verification_id_code"),
+        "crs_score": resume.get("crs_score"),
+        "issued_at": resume.get("issued_at"),
+        "expires_at": resume.get("expires_at"),
+        "user": {"name": user["name"], "role": user["role"]} if user else None,
+        "specialization": (candidate_profile or {}).get("specialization_name_ar"),
+        "experience_level": (candidate_profile or {}).get("experience_level"),
+        "years_experience": (candidate_profile or {}).get("years_experience"),
+        "skills": skills,
+        "crs_breakdown": (crs or {}).get("breakdown"),
+    }
 
 
 # -------------------- Experts --------------------
@@ -1030,12 +1106,8 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
         "uploaded_at": now_utc().isoformat(),
     })
 
-    # Advance verification stage
-    await db.verifications.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"current_stage": "cv_analyzed", "updated_at": now_utc().isoformat()},
-         "$push": {"history": {"stage": "cv_analyzed", "at": now_utc().isoformat()}}},
-    )
+    # Advance verification stage (state machine: forward-only)
+    await advance_stage(user["id"], "cv_analyzed")
     await _log_audit(user["id"], user["role"], "cv_analyzed", "user", user["id"],
                      {"filename": fname, "engine": engine, "chars": len(text)})
     return {
@@ -1051,32 +1123,38 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
 
 
 # -------------------- Adaptive Assessment Engine --------------------
-ASSESSMENT_GEN_PROMPT = """أنت مولّد تقييمات تكيّفي لمنصة CREW EVEREST.
+ASSESSMENT_GEN_PROMPT = """You are an adaptive assessment generator for the CREW EVEREST platform.
 
-ولّد 15 سؤالاً متنوعاً وذكياً لتقييم مرشّح في تخصص محدد ومستوى محدد.
+You must generate 15 diverse intelligent questions to assess a candidate in a specific specialization and level.
 
-التنوع المطلوب:
-- 9 أسئلة اختيار من متعدد (MCQ): كل سؤال له 4 خيارات وإجابة صحيحة واحدة
-- 4 أسئلة قصيرة (short_answer): جواب نصي قصير + معايير تقييم
-- 2 سؤال سيناريو (scenario): موقف عملي مع معايير تقييم
+LANGUAGE RULE (CRITICAL):
+- The caller will specify the assessment language: "ar" (Arabic) or "en" (English).
+- Every part of every question MUST be in that single language: the question text, ALL option strings, scoring_criteria, expected_keywords, competency name.
+- Do NOT mix languages within a single question. Do NOT use English technical terms in Arabic options or vice versa, unless the term is a universal proper noun (e.g. "AWS", "Python") AND it is used identically across both languages of the assessment.
+- No transliteration. No bilingual labels like "خيار 1 (Option 1)".
 
-أعد JSON صالحاً فقط:
+Required diversity (exactly):
+- 9 multiple-choice questions (MCQ): 4 options each, exactly one correct answer
+- 4 short_answer questions: with scoring criteria
+- 2 scenario questions: practical situation + scoring criteria
+
+Return JSON only:
 {
   "questions": [
     {
       "id": "q1",
       "type": "mcq",
-      "text": "نص السؤال",
-      "options": ["خيار 1", "خيار 2", "خيار 3", "خيار 4"],
+      "text": "question text in the requested language",
+      "options": ["option 1", "option 2", "option 3", "option 4"],
       "correct_answer_index": <0-3>,
       "weight": <0.5-2.0>,
-      "competency": "الكفاءة المختبرة"
+      "competency": "competency name in the requested language"
     },
     {
       "id": "q2",
       "type": "short_answer",
-      "text": "نص السؤال",
-      "scoring_criteria": ["معيار 1", "معيار 2"],
+      "text": "question text in the requested language",
+      "scoring_criteria": ["criterion 1", "criterion 2"],
       "expected_keywords": ["..."],
       "weight": 1.5,
       "competency": "..."
@@ -1084,7 +1162,7 @@ ASSESSMENT_GEN_PROMPT = """أنت مولّد تقييمات تكيّفي لمن�
     {
       "id": "q3",
       "type": "scenario",
-      "text": "وصف موقف وسؤال",
+      "text": "scenario description and question",
       "scoring_criteria": ["..."],
       "weight": 2.0,
       "competency": "..."
@@ -1092,15 +1170,61 @@ ASSESSMENT_GEN_PROMPT = """أنت مولّد تقييمات تكيّفي لمن�
   ]
 }
 
-اجعل الأسئلة عملية، تكنّولوجية حديثة، وملائمة بالضبط للتخصص والمستوى. تجنب الأسئلة العامة المبتذلة."""
+Make questions practical, modern, and exactly suited to the specialization and level. Avoid generic trivia."""
+
+
+def _detect_script(text: str) -> str:
+    """Naive script detector: returns 'ar' if Arabic letters dominate, else 'en'.
+    Used to validate that AI didn't mix languages within a question."""
+    if not text:
+        return "en"
+    ar = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
+    en = sum(1 for c in text if ("a" <= c.lower() <= "z"))
+    if ar == 0 and en == 0:
+        return "en"
+    return "ar" if ar > en else "en"
+
+
+def _question_language_consistent(q: dict, expected: str) -> bool:
+    """Reject questions where the script of `text` doesn't match the script
+    of the options (or of scoring_criteria for short/scenario)."""
+    text_lang = _detect_script(q.get("text", ""))
+    if text_lang != expected:
+        return False
+    if q.get("type") == "mcq":
+        opts = q.get("options") or []
+        for o in opts:
+            if _detect_script(o) != expected:
+                return False
+    else:
+        for c in q.get("scoring_criteria") or []:
+            if _detect_script(c) != expected:
+                return False
+    return True
+
+
+class StartAssessmentRequest(BaseModel):
+    language: Optional[str] = None  # "ar" or "en" — defaults to profile preference
 
 
 @api_router.post("/assessments/start")
-async def start_assessment(user: dict = Depends(get_current_user)):
+async def start_assessment(payload: Optional[StartAssessmentRequest] = None, user: dict = Depends(get_current_user)):
+    # State-machine prerequisite: candidate must have completed CV analysis
+    await require_stage_at_least(
+        user["id"], "cv_analyzed",
+        "يجب رفع السيرة الذاتية وتحليلها قبل البدء بالتقييم",
+    )
     # Check profile setup
     profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
     if not profile:
         raise HTTPException(status_code=400, detail="أكمل إعداد الملف أولاً")
+
+    # Resolve assessment language (user choice > profile default > Arabic)
+    requested_lang = (payload.language if payload else None) or ""
+    if requested_lang not in ("ar", "en"):
+        # Fall back to first language code from profile (e.g. ["ar","en"] → "ar")
+        plangs = profile.get("languages") or []
+        requested_lang = plangs[0] if plangs and plangs[0] in ("ar", "en") else "ar"
 
     # Check existing in-progress
     existing = await db.assessment_sessions.find_one({
@@ -1134,11 +1258,15 @@ async def start_assessment(user: dict = Depends(get_current_user)):
     exp_level = profile.get("experience_level", "mid")
     years = profile.get("years_experience", 3)
 
-    prompt = f"""ولّد التقييم لـ:
-- التخصص: {spec_name} ({sub_spec})
-- المستوى: {exp_level}
-- سنوات الخبرة: {years}
-- لغة الأسئلة: العربية (مع مصطلحات تقنية بالإنجليزية حسب الحاجة)"""
+    lang_label = "Arabic (ar)" if requested_lang == "ar" else "English (en)"
+    prompt = f"""Generate the assessment.
+
+SPECIALIZATION: {spec_name} ({sub_spec})
+LEVEL: {exp_level}
+YEARS_OF_EXPERIENCE: {years}
+LANGUAGE: {lang_label}
+
+CRITICAL: Every question text, every option, every scoring_criterion and competency MUST be written entirely in {lang_label}. Do NOT mix Arabic and English within the same question."""
 
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
@@ -1158,6 +1286,20 @@ async def start_assessment(user: dict = Depends(get_current_user)):
     if len(questions) < 5:
         raise HTTPException(status_code=500, detail="لم يتم توليد أسئلة كافية")
 
+    # Language consistency post-validation — drop questions where script of
+    # text doesn't match script of options/criteria. If too many drop, the
+    # session is rejected so the user can retry.
+    consistent = [q for q in questions if _question_language_consistent(q, requested_lang)]
+    if len(consistent) < max(5, int(0.7 * len(questions))):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "تم توليد أسئلة بلغة مختلطة. أعد المحاولة. "
+                "Mixed-language questions were generated; please retry."
+            ),
+        )
+    questions = consistent
+
     # Assign ids if missing
     for i, q in enumerate(questions):
         if "id" not in q:
@@ -1170,6 +1312,7 @@ async def start_assessment(user: dict = Depends(get_current_user)):
         "user_id": user["id"],
         "specialization_code": profile.get("specialization_code"),
         "experience_level": exp_level,
+        "language": requested_lang,
         "questions": questions,
         "answers": [],
         "current_index": 0,
@@ -1337,13 +1480,9 @@ async def finalize_assessment(session_id: str, user: dict = Depends(get_current_
     }
     await db.assessment_sessions.update_one({"id": session_id}, {"$set": update})
 
-    # Update verification
+    # Update verification (state machine: forward-only)
     if passed:
-        await db.verifications.update_one(
-            {"user_id": user["id"]},
-            {"$set": {"current_stage": "assessment_completed", "updated_at": now_utc().isoformat()},
-             "$push": {"history": {"stage": "assessment_completed", "at": now_utc().isoformat()}}},
-        )
+        await advance_stage(user["id"], "assessment_completed")
     await _log_audit(user["id"], user["role"], "assessment_completed", "assessment_session", session_id, {"score": final_score, "passed": passed})
     return {"final_score": final_score, "passed": passed, "passing_threshold": passing, "breakdown": breakdown, "results": all_results}
 
@@ -1519,6 +1658,9 @@ class BookInterviewRequest(BaseModel):
 
 @api_router.post("/verification/book-interview")
 async def book_verification_interview(payload: BookInterviewRequest, user: dict = Depends(get_current_user)):
+    # State-machine prerequisite
+    await require_stage_at_least(user["id"], "assessment_completed",
+                                 "يجب اجتياز التقييم قبل حجز المقابلة")
     # Ensure assessment passed
     last = await db.assessment_sessions.find_one({"user_id": user["id"], "status": "completed", "passed": True})
     if not last:
@@ -1540,11 +1682,7 @@ async def book_verification_interview(payload: BookInterviewRequest, user: dict 
         "created_at": now_utc().isoformat(),
     }
     await db.interview_bookings.insert_one(booking)
-    await db.verifications.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"current_stage": "interview_scheduled", "updated_at": now_utc().isoformat()},
-         "$push": {"history": {"stage": "interview_scheduled", "at": now_utc().isoformat(), "expert_id": expert["id"]}}},
-    )
+    await advance_stage(user["id"], "interview_scheduled")
     await _log_audit(user["id"], user["role"], "interview_booked", "booking", booking["id"], {"expert_id": expert["id"]})
     booking.pop("_id", None)
     return booking
@@ -1562,16 +1700,24 @@ async def mark_recording_complete(payload: dict, user: dict = Depends(get_curren
     video_id = payload.get("video_id")  # from interview_videos
     if not booking_id:
         raise HTTPException(status_code=400, detail="معرّف الحجز مطلوب")
+    # Verify the booking belongs to the user
+    booking = await db.interview_bookings.find_one({"id": booking_id, "candidate_id": user["id"]})
+    if not booking:
+        raise HTTPException(status_code=404, detail="الحجز غير موجود")
+    # Require an actual interview video to be uploaded for this user before
+    # advancing — prevents "skipping" the interview by sending a fake id.
+    video_count = await db.interview_videos.count_documents({"candidate_id": user["id"]})
+    if video_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="يجب رفع فيديو مقابلة واحد على الأقل قبل الإقرار باكتمال التسجيل",
+        )
     await db.interview_bookings.update_one({"id": booking_id, "candidate_id": user["id"]}, {"$set": {
         "status": "recorded",
         "video_id": video_id,
         "recorded_at": now_utc().isoformat(),
     }})
-    await db.verifications.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"current_stage": "interview_completed", "updated_at": now_utc().isoformat()},
-         "$push": {"history": {"stage": "interview_completed", "at": now_utc().isoformat()}}},
-    )
+    await advance_stage(user["id"], "interview_completed")
     return {"ok": True}
 
 
@@ -1607,6 +1753,10 @@ AI_INTERVIEW_ANALYSIS_PROMPT = """أنت محلل مقابلات AI لمنصة C
 async def process_full_verification(user: dict = Depends(get_current_user)):
     """One-shot: simulates expert evaluation + AI interview analysis + computes CRS + generates Verified Resume.
     For MVP demo — production would have separate expert UI."""
+
+    # State-machine prerequisite
+    await require_stage_at_least(user["id"], "interview_completed",
+                                 "يجب إكمال تسجيل المقابلة قبل المعالجة النهائية")
 
     # Gather context
     profile = await db.candidate_profiles.find_one({"user_id": user["id"]})
@@ -1725,13 +1875,13 @@ async def process_full_verification(user: dict = Depends(get_current_user)):
         # Update cv_profiles verification_token to match (for QR endpoint)
         await db.cv_profiles.update_one({"user_id": user["id"]}, {"$set": {"verification_token": verify_token}})
 
-    # Advance verification state
+    # Advance verification to terminal state (state machine: forward-only)
     final_stage = "verified" if decision == "passed" else ("needs_development" if decision == "needs_development" else "failed")
-    await db.verifications.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"current_stage": final_stage, "updated_at": now_utc().isoformat(), "final_decision": decision},
-         "$push": {"history": {"stage": final_stage, "at": now_utc().isoformat(), "crs": crs["final_score"]}}},
-    )
+    advanced = await advance_stage(user["id"], final_stage)
+    if advanced:
+        await db.verifications.update_one(
+            {"user_id": user["id"]}, {"$set": {"final_decision": decision}}
+        )
     await _log_audit(user["id"], user["role"], "verification_processed", "user", user["id"], {"crs": crs["final_score"], "decision": decision, "code": verification_id_code})
 
     return {
@@ -2048,6 +2198,7 @@ async def recruiter_candidates(q: Optional[str] = None, user: dict = Depends(req
         {"$match": {"role": "candidate"}},
         {"$lookup": {"from": "cv_profiles", "localField": "id", "foreignField": "user_id", "as": "profile"}},
         {"$lookup": {"from": "interview_videos", "localField": "id", "foreignField": "candidate_id", "as": "videos"}},
+        {"$lookup": {"from": "verified_resumes", "localField": "id", "foreignField": "user_id", "as": "resume"}},
         {"$match": {"profile.0": {"$exists": True}}},
         {"$project": {
             "_id": 0,
@@ -2056,6 +2207,7 @@ async def recruiter_candidates(q: Optional[str] = None, user: dict = Depends(req
             "email": 1,
             "profile": {"$arrayElemAt": ["$profile", 0]},
             "videos_count": {"$size": "$videos"},
+            "resume": {"$arrayElemAt": ["$resume", 0]},
         }},
     ]
     rows = await db.users.aggregate(pipeline).to_list(200)
@@ -2066,10 +2218,13 @@ async def recruiter_candidates(q: Optional[str] = None, user: dict = Depends(req
             r for r in rows
             if ql in (r.get("name", "") + " " + r.get("email", "") + " " + " ".join(r.get("profile", {}).get("analysis", {}).get("skills", []))).lower()
         ]
-    # Clean & shape
+    # Clean & shape — only mark is_verified=true if a non-revoked
+    # verified_resume actually exists (Wave-1 trust fix)
     out = []
     for r in rows:
         a = r.get("profile", {}).get("analysis", {}) or {}
+        resume = r.get("resume") or {}
+        is_verified = bool(resume and not resume.get("revoked"))
         out.append({
             "id": r["id"],
             "name": r["name"],
@@ -2078,8 +2233,11 @@ async def recruiter_candidates(q: Optional[str] = None, user: dict = Depends(req
             "skills": a.get("skills", [])[:8],
             "summary": a.get("summary", ""),
             "videos_count": r.get("videos_count", 0),
+            "is_verified": is_verified,
+            "crs_score": resume.get("crs_score") if is_verified else None,
+            "verification_id_code": resume.get("verification_id_code") if is_verified else None,
         })
-    out.sort(key=lambda x: (x.get("overall_score") or 0), reverse=True)
+    out.sort(key=lambda x: (x.get("crs_score") or x.get("overall_score") or 0), reverse=True)
     return out
 
 
@@ -2138,6 +2296,13 @@ async def startup_event():
     await db.interview_bookings.create_index("candidate_id")
     await db.career_readiness_scores.create_index("user_id")
     await db.verified_resumes.create_index("verification_token")
+
+    # Wave-1 migration: unify career_guidance_seeker → candidate
+    migrated = await db.users.update_many(
+        {"role": "career_guidance_seeker"}, {"$set": {"role": "candidate"}}
+    )
+    if migrated.modified_count:
+        logger.info(f"Migrated {migrated.modified_count} seeker users → candidate")
 
     # Seed Specializations
     spec_count = await db.specializations.count_documents({})

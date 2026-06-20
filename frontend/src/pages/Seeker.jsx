@@ -8,7 +8,6 @@ export default function Seeker() {
   const [file, setFile] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [profile, setProfile] = useState(null);
-  const [qr, setQr] = useState(null);
   const [error, setError] = useState("");
 
   const loadProfile = async () => {
@@ -16,8 +15,6 @@ export default function Seeker() {
       const { data } = await api.get("/cv/profile");
       if (data && data.analysis) {
         setProfile(data);
-        const qrRes = await api.get("/cv/qr");
-        setQr(qrRes.data);
       }
     } catch (_) {}
   };
@@ -38,9 +35,7 @@ export default function Seeker() {
       const form = new FormData();
       form.append("file", file);
       const { data } = await api.post("/cv/analyze-deep", form, { headers: { "Content-Type": "multipart/form-data" } });
-      setProfile({ analysis: data.analysis, verification_token: data.verification_token, filename: file.name });
-      const qrRes = await api.get("/cv/qr");
-      setQr(qrRes.data);
+      setProfile({ analysis: data.analysis, filename: file.name });
     } catch (err) {
       const detail = err.response?.data?.detail;
       setError(typeof detail === "string" ? detail : "فشل التحليل. حاول مرة أخرى.");
@@ -89,8 +84,8 @@ export default function Seeker() {
         <div className="bg-white rounded-2xl p-6 border border-slate-200 md:col-span-2 shadow-sm" data-testid="ai-score-card">
           <div className="flex items-center justify-between mb-5">
             <h3 className="font-bold text-slate-900">تقييم الذكاء الاصطناعي</h3>
-            <span className="text-xs bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-full font-bold border border-emerald-100 flex items-center gap-1">
-              <CheckCircle2 className="w-3 h-3" /> {a ? "تم التحقق" : "بانتظار التحليل"}
+            <span className="text-xs bg-blue-50 text-blue-700 px-2.5 py-1 rounded-full font-bold border border-blue-100 flex items-center gap-1">
+              <CheckCircle2 className="w-3 h-3" /> {a ? "تم تحليل السيرة" : "بانتظار التحليل"}
             </span>
           </div>
           <div className="flex items-center gap-6">
@@ -216,32 +211,23 @@ export default function Seeker() {
           )}
         </div>
 
-        {/* QR */}
-        <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-blue-900 text-white rounded-2xl p-6 relative overflow-hidden grain shadow-xl" data-testid="qr-card">
+        {/* Verification status (NO QR/Verified ID until full journey completes) */}
+        <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-blue-900 text-white rounded-2xl p-6 relative overflow-hidden grain shadow-xl" data-testid="verification-status-card">
           <div className="relative z-10">
             <div className="flex items-center gap-1.5 text-cyan-300 text-xs font-bold mb-4">
-              <ShieldCheck className="w-4 h-4" /> الهوية الموثّقة
+              <ShieldCheck className="w-4 h-4" /> رحلة التحقق
             </div>
-            <div className="bg-white rounded-xl p-3 flex items-center justify-center mb-4 aspect-square">
-              {qr ? (
-                <img src={qr.qr_data_url} alt="QR" className="w-full h-full object-contain" data-testid="qr-image" />
-              ) : (
-                <div className="text-slate-400 text-xs text-center px-4">حلّل سيرتك الذاتية لتوليد رمز التحقق</div>
-              )}
-            </div>
-            <p className="text-xs text-slate-300 leading-relaxed mb-3">
-              امسح للتحقق الفوري من الهوية والاعتمادات في أي مقابلة أو فعالية.
+            <p className="text-sm text-slate-200 leading-relaxed mb-4">
+              تحليل السيرة هو الخطوة <b className="text-white">2 من 7</b> في رحلة التحقق. الـ Verification ID والـ QR Code يُصدران فقط بعد:
             </p>
             <div className="text-[11px] text-cyan-300 space-y-1.5">
-              <div className="flex items-center gap-1.5">✓ <span>سيرة ذاتية موثّقة</span></div>
-              <div className="flex items-center gap-1.5">✓ <span>نتائج تقييم محفوظة</span></div>
-              <div className="flex items-center gap-1.5">✓ <span>سجل مقابلات موثّق</span></div>
+              <div className="flex items-center gap-1.5">○ <span>إكمال التقييم الذكي (≥ علامة النجاح)</span></div>
+              <div className="flex items-center gap-1.5">○ <span>إجراء مقابلة الخبير</span></div>
+              <div className="flex items-center gap-1.5">○ <span>الحصول على CRS ≥ 80</span></div>
             </div>
-            {qr && (
-              <a href={qr.verify_url} target="_blank" rel="noreferrer" className="block mt-4 text-[11px] text-cyan-400 hover:text-cyan-300 truncate underline" data-testid="qr-verify-link">
-                {qr.verify_url}
-              </a>
-            )}
+            <Link to="/verification" className="block mt-5 text-center text-xs bg-white/10 hover:bg-white/15 border border-white/20 text-white font-bold py-2.5 rounded-lg transition-all" data-testid="goto-tracker-btn">
+              تابع رحلة التحقق ←
+            </Link>
           </div>
         </div>
       </div>

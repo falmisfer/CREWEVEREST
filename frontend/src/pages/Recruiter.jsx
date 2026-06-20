@@ -90,7 +90,7 @@ export default function Recruiter() {
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="font-bold text-slate-900 truncate">{c.name}</h3>
-                    <ShieldCheck className="w-4 h-4 text-cyan-500 flex-shrink-0" />
+                    {c.is_verified && <ShieldCheck className="w-4 h-4 text-cyan-500 flex-shrink-0" data-testid="verified-badge" />}
                   </div>
                   <p className="text-xs text-slate-500 truncate">{c.email}</p>
                 </div>
@@ -127,7 +127,7 @@ export default function Recruiter() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <h2 className="text-xl font-black truncate">{selected.name}</h2>
-                      <ShieldCheck className="w-5 h-5 text-cyan-300" />
+                      {selected.is_verified && <ShieldCheck className="w-5 h-5 text-cyan-300" data-testid="modal-verified-badge" />}
                     </div>
                     <p className="text-xs text-cyan-300 flex items-center gap-1 mt-1"><Mail className="w-3 h-3" />{selected.email}</p>
                   </div>
