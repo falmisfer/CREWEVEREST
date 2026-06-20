@@ -64,7 +64,7 @@ export default function Seeker() {
               <Upload className="w-6 h-6 text-blue-600" />
             </div>
             <p className="text-sm font-bold mb-1">ارفع سيرتك الذاتية</p>
-            <p className="text-xs text-slate-400 mb-3">PDF أو Word — حتى 5MB</p>
+            <p className="text-xs text-slate-400 mb-3">PDF أو Word — حتى 10MB</p>
             <input ref={fileRef} type="file" hidden accept=".pdf,.docx,.txt" onChange={onFile} data-testid="cv-file-input" />
             {file && <p className="text-xs text-emerald-600 font-bold mb-2 truncate" data-testid="cv-file-name">📎 {file.name}</p>}
             <button

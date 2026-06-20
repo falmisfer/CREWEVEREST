@@ -73,20 +73,64 @@ def _extract_pdf_pypdf(content: bytes) -> str:
         return ""
 
 
+def _extract_pdf_ocr(content: bytes, dpi: int = 220) -> str:
+    """OCR fallback using Tesseract (Arabic + English).
+
+    Renders each PDF page to a high-DPI image via PyMuPDF then runs
+    Tesseract. Required for scanned/photographed PDFs where no native
+    text layer exists.
+    """
+    try:
+        import fitz
+        import pytesseract
+        from PIL import Image
+        text_parts = []
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            # Cap pages to keep latency reasonable
+            for i, page in enumerate(doc):
+                if i >= 15:
+                    break
+                # Render page → image at high DPI for OCR accuracy
+                zoom = dpi / 72.0
+                mat = fitz.Matrix(zoom, zoom)
+                pix = page.get_pixmap(matrix=mat, alpha=False)
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                # Arabic + English (Tesseract handles RTL automatically)
+                t = pytesseract.image_to_string(img, lang="ara+eng")
+                if t and t.strip():
+                    text_parts.append(t)
+        return "\n".join(text_parts)
+    except Exception as e:
+        logger.warning("OCR extraction failed: %s", e)
+        return ""
+
+
 def extract_pdf_text(content: bytes) -> Tuple[str, str]:
     """Returns (best_text, engine_name). Picks whichever engine produced
-    the largest output (largest text usually = most complete extraction)."""
+    the largest output (largest text usually = most complete extraction).
+
+    Order: native text extractors first (cheap), OCR last (expensive but
+    necessary for scanned/image-only PDFs).
+    """
+    # First try the 3 native engines
     candidates = [
         ("pymupdf", _extract_pdf_pymupdf(content)),
         ("pdfplumber", _extract_pdf_pdfplumber(content)),
         ("pypdf", _extract_pdf_pypdf(content)),
     ]
-    # Pick the longest non-empty result
     best_engine, best_text = "", ""
     for name, t in candidates:
         norm = _normalize(t)
         if len(norm) > len(best_text):
             best_text, best_engine = norm, name
+
+    # If native extraction produced almost nothing (e.g. scanned PDF),
+    # fall back to OCR. Threshold = 40 chars (catches blank pages too).
+    if len(best_text) < 40:
+        ocr_text = _normalize(_extract_pdf_ocr(content))
+        if len(ocr_text) > len(best_text):
+            best_text, best_engine = ocr_text, "ocr"
+
     return best_text, best_engine
 
 

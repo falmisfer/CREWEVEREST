@@ -604,8 +604,8 @@ async def analyze_cv_with_ai(cv_text: str) -> dict:
 @api_router.post("/cv/analyze")
 async def analyze_cv(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     content = await file.read()
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="حجم الملف أكبر من 5MB")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="حجم الملف أكبر من 10MB")
     text = extract_text_from_upload(file.filename or "cv.pdf", content)
     analysis = await analyze_cv_with_ai(text)
     # Persist as profile
@@ -875,17 +875,17 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
     from cv_extractor import extract_cv_text
 
     content = await file.read()
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="حجم الملف أكبر من 5MB")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="حجم الملف أكبر من 10MB")
     fname = file.filename or "cv.pdf"
     text, engine = extract_cv_text(fname, content)
     if not text.strip():
         raise HTTPException(
             status_code=422,
             detail=(
-                "تعذّر استخراج النص من الملف. قد يكون ملف PDF عبارة عن صور ممسوحة "
-                "(scanned) أو محمياً بكلمة مرور. حاول الرفع بصيغة DOCX، أو أعد حفظ "
-                "PDF باستخدام محرر يدعم النص القابل للنسخ."
+                "تعذّر استخراج النص من الملف حتى بعد محاولة OCR. "
+                "قد يكون الملف فارغاً أو محمياً بكلمة مرور أو غير مدعوم. "
+                "الرجاء إعادة تصديره من محرر يدعم النص أو رفعه بصيغة DOCX."
             ),
         )
 
@@ -917,33 +917,46 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
     except Exception:
         raise HTTPException(status_code=500, detail="استجابة الذكاء الاصطناعي غير صالحة")
 
-    # ----- Auto-populate candidate profile (review-and-edit) -----
+    # ----- Auto-populate candidate profile (CV-DRIVEN, overrides manual entries) -----
+    # Per approved business logic: extracted facts ARE the source of truth;
+    # the user only reviews & corrects them — they do NOT need to be guessed.
     personal = analysis.get("personal_info") or {}
     spec_guess = analysis.get("specialization_guess") or {}
-    yrs = analysis.get("years_experience")
+    yrs_raw = analysis.get("years_experience")
     exp_level = analysis.get("experience_level")
 
+    # Map LLM-returned level (junior/mid/senior/expert) to the
+    # taxonomy used by ProfileSetup (entry/mid/senior/executive)
+    level_map = {"junior": "entry", "mid": "mid", "senior": "senior", "expert": "executive"}
+    mapped_level = level_map.get(exp_level)
+
     profile_patch = {}
-    if isinstance(yrs, (int, float)) and yrs >= 0 and not (profile or {}).get("years_experience"):
-        profile_patch["years_experience"] = int(yrs)
-    if exp_level in {"junior", "mid", "senior", "expert"} and not (profile or {}).get("experience_level"):
-        profile_patch["experience_level"] = exp_level
-    if spec_guess.get("main_area_ar") and not (profile or {}).get("specialization_name_ar"):
+    extracted_years = None
+    if isinstance(yrs_raw, (int, float)) and yrs_raw >= 0:
+        extracted_years = int(yrs_raw)
+        profile_patch["years_experience"] = extracted_years
+    if mapped_level:
+        profile_patch["experience_level"] = mapped_level
+    if spec_guess.get("main_area_ar"):
         profile_patch["specialization_name_ar"] = spec_guess.get("main_area_ar")
+        profile_patch["specialization_source"] = "cv_extraction"
     if spec_guess.get("sub_area_ar"):
-        profile_patch.setdefault("sub_specialization_ar", spec_guess.get("sub_area_ar"))
+        profile_patch["sub_specialization_ar"] = spec_guess.get("sub_area_ar")
     # Languages
     cats = (analysis.get("skills_categorized") or {})
     langs = cats.get("languages") or []
     if isinstance(langs, list) and langs:
         profile_patch["languages"] = langs
-    # Personal info on profile (for display only — user still controls account name/email)
+    # Personal info
     if personal.get("headline"):
         profile_patch["headline"] = personal.get("headline")
     if personal.get("location"):
         profile_patch["location"] = personal.get("location")
     if personal.get("phone"):
         profile_patch["phone"] = personal.get("phone")
+    if personal.get("email"):
+        profile_patch["cv_email"] = personal.get("email")
+
     if profile_patch:
         profile_patch["updated_at"] = now_utc().isoformat()
         profile_patch["auto_populated_from_cv"] = True
@@ -951,6 +964,34 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
             {"user_id": user["id"]},
             {"$set": profile_patch},
             upsert=True,
+        )
+
+    # ----- Re-evaluate LinkedIn requirement based on EXTRACTED years -----
+    # If extracted_years >= threshold AND the user hasn't provided a
+    # LinkedIn URL yet AND no exception is approved, mark profile as
+    # blocked — front-end will route them to /setup step 3 to add it.
+    linkedin_enforcement = None
+    if extracted_years is not None and user["role"] in ("candidate", "career_guidance_seeker"):
+        policy = await evaluate_linkedin_requirement(db, user["role"], extracted_years)
+        u_doc = await db.users.find_one({"id": user["id"]})
+        has_li = bool((profile or {}).get("linkedin_url"))
+        has_exception = (u_doc or {}).get("linkedin_status") == "exception_approved"
+        linkedin_enforcement = {
+            "required": policy["required"],
+            "reason": policy["reason"],
+            "can_request_exception": policy["can_request_exception"],
+            "user_has_linkedin": has_li,
+            "exception_approved": has_exception,
+            "blocked": policy["required"] and not has_li and not has_exception,
+            "extracted_years": extracted_years,
+        }
+        # Reflect on the profile so /profile/setup can re-check on next save
+        await db.candidate_profiles.update_one(
+            {"user_id": user["id"]},
+            {"$set": {
+                "linkedin_required": policy["required"],
+                "linkedin_requirement_reason": policy["reason"],
+            }},
         )
 
     # Save as cv_profile (existing collection) + new cv_upload (versioned)
@@ -998,6 +1039,7 @@ async def analyze_cv_deep(file: UploadFile = File(...), user: dict = Depends(get
         "extracted_chars": len(text),
         "profile_auto_populated": bool(profile_patch),
         "profile_patch": profile_patch,
+        "linkedin_enforcement": linkedin_enforcement,
     }
 
 
